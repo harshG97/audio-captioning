@@ -338,10 +338,19 @@ layer 4: ...`). The mix weights train at their own rate (`--layer_mix_lr`,
 default 1e-3), since at LoRA's rate a handful of numbers would hardly move
 in a few epochs. GPT-2 runs refuse such a folder.
 
+Blending gives the model one vector per position, an average of the layers.
+`LAYER_MERGE=concat` (run suffix `_lcat`) instead keeps the normalised
+layers side by side, so the projector reads each one separately and can
+take, say, timing from an early layer and sound identity from the last. Its
+first layer is then three times as wide (about 2.4M more parameters for
+Qwen2.5-1.5B); the number of audio tokens is unchanged. It uses the same
+features folder.
+
 ```bash
 L=$HOME/scratch/recap/features_beats_l4-8-12
 LAYERS=4,8,12 FEAT_DIR=$L BEATS_CKPT=... scripts/submit.sh beats-features
-ARCH=prefix FEAT_DIR=$L TAG=beats-l4-8-12 scripts/submit.sh run-c
+ARCH=prefix FEAT_DIR=$L TAG=beats-l4-8-12 scripts/submit.sh run-c                      # blended
+ARCH=prefix LAYER_MERGE=concat FEAT_DIR=$L TAG=beats-l4-8-12 scripts/submit.sh run-c   # side by side
 ```
 
 Sound labels need the last layer alone, so build them in the single-layer

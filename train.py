@@ -25,8 +25,8 @@ from transformers import EarlyStoppingCallback, Trainer, TrainerCallback, Traini
 from data.access_id import DATASETS
 from data.recap_dataset import RecapCollator, RecapDataset
 from model.build_recap import ATTENTION_SIZE_TO_REDUCE_FACTOR, build_recap
-from model.prefix_lm import (AUDIO_MERGES, LAYER_MIX_PARAMETER, LORA_TARGET_SETS, AudioPrefixLM,
-                             build_prefix_lm)
+from model.prefix_lm import (AUDIO_MERGES, LAYER_MERGES, LAYER_MIX_PARAMETER, LORA_TARGET_SETS,
+                             AudioPrefixLM, build_prefix_lm)
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,6 +66,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--projector_lr", type=float, default=None,
                    help="prefix: learning rate of the audio projector, which starts from "
                         "scratch (default: --learning_rate, which then applies to LoRA only).")
+    p.add_argument("--layer_merge", choices=list(LAYER_MERGES), default="mix",
+                   help="prefix, with several --feature_layers: mix (default) blends the layers "
+                        "into one vector with learned weights; concat keeps them side by side, "
+                        "so the projector reads each layer separately.")
     p.add_argument("--layer_mix_lr", type=float, default=1e-3,
                    help="prefix, with several --feature_layers: learning rate of the weights that "
                         "mix the layers (default 1e-3). They are a handful of numbers that start "
@@ -236,7 +240,7 @@ def parse_args() -> argparse.Namespace:
                    "--lora_r": args.lora_r != 16, "--lora_alpha": args.lora_alpha is not None,
                    "--lora_dropout": args.lora_dropout != 0.05, "--lora_targets": args.lora_targets != "all",
                    "--projector_lr": args.projector_lr is not None,
-                   "--layer_mix_lr": args.layer_mix_lr != 1e-3,
+                   "--layer_mix_lr": args.layer_mix_lr != 1e-3, "--layer_merge": args.layer_merge != "mix",
                    "--lora_warmup_epochs": args.lora_warmup_epochs != 0}
     if args.arch != "prefix" and any(prefix_only.values()):
         p.error(f"{', '.join(k for k, v in prefix_only.items() if v)} only apply to --arch prefix")
@@ -248,8 +252,10 @@ def parse_args() -> argparse.Namespace:
         p.error("--projector_lr must be positive")
     if args.layer_mix_lr <= 0:
         p.error("--layer_mix_lr must be positive")
-    if args.layer_mix_lr != 1e-3 and len(args.feature_layers) < 2:
-        p.error("--layer_mix_lr only applies with two or more --feature_layers")
+    if args.layer_merge != "mix" and len(args.feature_layers) < 2:
+        p.error("--layer_merge only applies with two or more --feature_layers")
+    if args.layer_mix_lr != 1e-3 and (len(args.feature_layers) < 2 or args.layer_merge != "mix"):
+        p.error("--layer_mix_lr only applies with two or more --feature_layers and --layer_merge mix")
     if args.attention_size is not None:
         args.cross_attention_reduce_factor = ATTENTION_SIZE_TO_REDUCE_FACTOR[args.attention_size]
     elif args.cross_attention_reduce_factor is None:
@@ -549,7 +555,7 @@ def main() -> None:
         model, tokenizer = build_prefix_lm(
             llm_name=args.decoder_name,
             feature_width=stored_width // n_feature_layers,
-            feature_layers=args.feature_layers,
+            feature_layers=args.feature_layers, layer_merge=args.layer_merge,
             audio_pool=args.audio_pool,
             audio_merge=args.audio_merge,
             lora_r=args.lora_r,
@@ -659,6 +665,8 @@ def main() -> None:
     if args.snapshot_every > 0 or args.checkpoint_every > 0:
         callbacks.append(SnapshotCallback(args.snapshot_every, args.checkpoint_every))
 
+    # Several encoder layers blended with learned weights (not kept side by side).
+    mixes_layers = args.arch == "prefix" and len(args.feature_layers) > 1 and args.layer_merge == "mix"
     trainer = RecapTrainer(
         model=model,
         args=training_args,
@@ -669,7 +677,7 @@ def main() -> None:
         callbacks=callbacks or None,
         projector_lr=args.projector_lr,
         lora_warmup_epochs=args.lora_warmup_epochs,
-        layer_mix_lr=args.layer_mix_lr if args.arch == "prefix" and len(args.feature_layers) > 1 else None,
+        layer_mix_lr=args.layer_mix_lr if mixes_layers else None,
     )
 
     if trainer.layer_mix_lr is not None:
@@ -696,7 +704,7 @@ def main() -> None:
     print(f"[history] {n} rows -> {os.path.join(args.output_dir, 'history.csv')}")
     trainer.save_model(args.output_dir)
     tokenizer.save_pretrained(args.output_dir)
-    if args.arch == "prefix" and len(args.feature_layers) > 1:
+    if mixes_layers:
         mix = model.projector.layer_mix().tolist()
         print("[layers] learned mix of encoder layers: "
               + ", ".join(f"layer {n}: {w:.3f}" for n, w in zip(args.feature_layers, mix)))

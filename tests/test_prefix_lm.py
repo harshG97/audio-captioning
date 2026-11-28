@@ -728,6 +728,45 @@ def test_projector_mixes_layers_with_learned_weights():
         single(feats)
 
 
+def test_projector_keeps_layers_side_by_side():
+    torch.manual_seed(0)
+    proj = AudioProjector(FEAT, 64, pool=4, n_layers=3, layer_merge="concat")
+    mix = AudioProjector(FEAT, 64, pool=4, n_layers=3)
+    feats = torch.randn(2, ENC_LEN, 3 * FEAT)
+    assert "layer_weights" not in proj.state_dict()                              # nothing to blend
+    assert proj.mlp[0].in_features == 3 * FEAT and proj.norm.normalized_shape == (3 * FEAT,)
+    assert mix.mlp[0].in_features == FEAT
+    # Each layer normalised on its own, then side by side, then pooled as usual.
+    normed = torch.cat([F.layer_norm(feats[..., i * FEAT:(i + 1) * FEAT], (FEAT,)) for i in range(3)], dim=-1)
+    pooled = normed.view(2, ENC_LEN // 4, 4, 3 * FEAT).mean(dim=2)
+    out = proj(feats)
+    assert out.shape == (2, ENC_LEN // 4, 64)
+    assert torch.allclose(out, proj.mlp(proj.norm(pooled)), atol=1e-6)
+    # The layers are read separately: swapping two of them changes the result,
+    # which an equal blend cannot tell apart.
+    a, b, c = (feats[..., i * FEAT:(i + 1) * FEAT] for i in range(3))
+    swapped = torch.cat([b, a, c], dim=-1)
+    assert not torch.allclose(proj(swapped), out, atol=1e-3)
+    assert torch.allclose(mix(swapped), mix(feats), atol=1e-5)
+    # A layer's scale does not matter (each is normalised), its content does.
+    assert torch.allclose(proj(torch.cat([a * 7, b, c], dim=-1)), out, atol=1e-4)
+    assert not torch.allclose(proj(torch.cat([a, b, torch.randn_like(c)], dim=-1)), out, atol=1e-3)
+    # With stacked audio tokens, a token holds its group's vectors, each with all layers.
+    stacked = AudioProjector(FEAT, 64, pool=2, merge="concat", n_layers=3, layer_merge="concat")
+    assert stacked.mlp[0].in_features == 2 * 3 * FEAT
+    grouped = normed.reshape(2, ENC_LEN // 2, 2 * 3 * FEAT)
+    assert torch.allclose(stacked(feats), stacked.mlp(stacked.norm(grouped)), atol=1e-6)
+    with pytest.raises(ValueError, match="layer mix only"):
+        proj.layer_mix()
+    with pytest.raises(ValueError, match="layer_merge must be"):
+        AudioProjector(FEAT, 64, pool=4, n_layers=3, layer_merge="sum")
+    with pytest.raises(ValueError, match="expected 3 layer"):
+        proj(torch.randn(2, ENC_LEN, 2 * FEAT))
+    # One layer: nothing to merge, so the option changes nothing.
+    one = AudioProjector(FEAT, 64, pool=4, layer_merge="concat")
+    assert one.mlp[0].in_features == FEAT and "layer_weights" not in one.state_dict()
+
+
 def _two_layer_files(data_files, tmp_path):
     csv, h5, cache = data_files
     wide = tmp_path / "wide.hdf5"
@@ -774,6 +813,52 @@ def test_train_py_with_several_layers(monkeypatch, llm_dir, data_files, tmp_path
         monkeypatch.setattr(sys, "argv", _argv(llm_dir, files if "4,12" in bad else data_files, tmp_path / "y", 1, *bad))
         with pytest.raises(SystemExit):
             train.main()
+
+
+def test_train_py_with_layers_side_by_side(monkeypatch, llm_dir, data_files, tmp_path, capsys):
+    import train
+    files = _two_layer_files(data_files, tmp_path)
+    out = tmp_path / "run"
+    _train(monkeypatch, llm_dir, files, out, 2, "--feature_layers", "4,12", "--layer_merge", "concat")
+    printed = capsys.readouterr().out
+    assert "encoder layers [4, 12] (side by side)" in printed
+    assert "learned mix" not in printed and "layer mix learning rate" not in printed
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["layer_merge"] == "concat" and cfg["feature_layers"] == [4, 12] and cfg["feature_width"] == FEAT
+    saved = _trained(out)
+    assert "projector.layer_weights" not in saved
+    assert saved["projector.mlp.0.weight"].shape == (64, 2 * FEAT)             # reads both layers
+    # No mix weights, so the Trainer's own optimizer is used, as in a one-layer run.
+    opt = torch.load(next(out.glob("checkpoint-*")) / "optimizer.pt", weights_only=True)
+    assert all("part" not in g for g in opt["param_groups"])
+    model = load_captioner(str(out))
+    assert model.projector.layer_merge == "concat" and model.projector.n_layers == 2
+    assert all(torch.equal(v, saved[k]) for k, v in model.state_dict().items())
+    preds, seen = _evaluate(monkeypatch, out, files, tmp_path / "p.json")
+    assert len(preds) == 2 and seen[0]["encoder_hidden"].shape == (1, ENC_LEN, 2 * FEAT)
+    # The same features with the default give a blended model with other weights.
+    mixed = tmp_path / "mixed"
+    _train(monkeypatch, llm_dir, files, mixed, 2, "--feature_layers", "4,12")
+    assert "(mixed)" in capsys.readouterr().out
+    assert _trained(mixed)["projector.mlp.0.weight"].shape == (64, FEAT)
+    assert load_captioner(str(mixed)).projector.layer_merge == "mix"
+    # A checkpoint from before the option (no layer_merge in its config) is a blended one.
+    cfg = json.loads((mixed / "config.json").read_text())
+    cfg.pop("layer_merge", None)
+    (mixed / "config.json").write_text(json.dumps(cfg))
+    old = load_captioner(str(mixed))
+    assert old.projector.layer_merge == "mix" and hasattr(old.projector, "layer_weights")
+    # The option needs several layers, the prefix model, and has no mix to tune.
+    for bad, data in ((["--layer_merge", "concat"], data_files),
+                      (["--layer_merge", "concat", "--feature_layers", "8"], data_files),
+                      (["--layer_merge", "concat", "--feature_layers", "4,12", "--layer_mix_lr", "1e-2"], files)):
+        monkeypatch.setattr(sys, "argv", _argv(llm_dir, data, tmp_path / "x", 1, *bad))
+        with pytest.raises(SystemExit):
+            train.parse_args()
+    monkeypatch.setattr(sys, "argv", _argv(llm_dir, files, tmp_path / "x", 1, "--layer_merge", "concat",
+                                           "--feature_layers", "4,12", arch="xattn"))
+    with pytest.raises(SystemExit):
+        train.parse_args()
 
 
 def test_layer_mix_weights_get_their_own_learning_rate(tmp_path, llm_dir):

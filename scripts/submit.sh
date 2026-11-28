@@ -42,6 +42,8 @@
 #     LORA_TARGETS=attn      LoRA on the attention layers only (default all)  -> _attn
 #     LORA_R=8               LoRA rank (default 16; alpha is twice the rank)  -> _r8
 #     LORA_DROPOUT=0.1       LoRA dropout (default 0.05)                      -> _ld0.1
+#     LAYER_MERGE=concat     on features with several encoder layers: keep the layers
+#                            side by side instead of blending them            -> _lcat
 #   KEEP=last                train all EPOCHS without early stopping and keep the
 #                            last epoch, as RECAP's code does. snapshots/ gets full,
 #                            resumable checkpoints every CHECKPOINT_EVERY (20)
@@ -164,7 +166,7 @@ case ${KEEP:-best} in
     last) VARIANT+="_last" ;;
     *) echo "KEEP must be best or last (got $KEEP)" >&2; exit 1 ;;
 esac
-PREFIX_SETTINGS="AUDIO_POOL AUDIO_MERGE LORA_R LORA_TARGETS LORA_DROPOUT PROJ_LR LORA_WARMUP"
+PREFIX_SETTINGS="AUDIO_POOL AUDIO_MERGE LORA_R LORA_TARGETS LORA_DROPOUT PROJ_LR LORA_WARMUP LAYER_MERGE"
 NUMBER='^([0-9]+\.?[0-9]*|\.[0-9]+)(e-?[0-9]+)?$'
 case ${ARCH:-xattn} in
     xattn)
@@ -179,6 +181,7 @@ case ${ARCH:-xattn} in
         case ${AUDIO_POOL:-4} in 1|2|4) ;; *) echo "AUDIO_POOL must be 1, 2 or 4 (got $AUDIO_POOL)" >&2; exit 1 ;; esac
         case ${AUDIO_MERGE:-mean} in mean|concat) ;; *) echo "AUDIO_MERGE must be mean or concat (got $AUDIO_MERGE)" >&2; exit 1 ;; esac
         case ${LORA_TARGETS:-all} in all|attn) ;; *) echo "LORA_TARGETS must be all or attn (got $LORA_TARGETS)" >&2; exit 1 ;; esac
+        case ${LAYER_MERGE:-mix} in mix|concat) ;; *) echo "LAYER_MERGE must be mix or concat (got $LAYER_MERGE)" >&2; exit 1 ;; esac
         [[ ${LORA_R:-16} =~ ^[1-9][0-9]*$ ]] || { echo "LORA_R must be a positive whole number (got $LORA_R)" >&2; exit 1; }
         for v in LORA_DROPOUT PROJ_LR LORA_WARMUP; do
             if [ -n "${!v:-}" ] && ! [[ ${!v} =~ $NUMBER ]]; then echo "$v must be a number (got ${!v})" >&2; exit 1; fi
@@ -193,6 +196,7 @@ case ${ARCH:-xattn} in
         if [ "${LORA_DROPOUT:-0.05}" != 0.05 ]; then VARIANT+="_ld$LORA_DROPOUT"; fi
         if [ -n "${PROJ_LR:-}" ]; then VARIANT+="_plr$PROJ_LR"; fi
         if [ -n "${LORA_WARMUP:-}" ] && [ "$LORA_WARMUP" != 0 ]; then VARIANT+="_wu$LORA_WARMUP"; fi
+        if [ "${LAYER_MERGE:-mix}" = concat ]; then VARIANT+="_lcat"; fi
         # An LLM with LoRA converges in far fewer epochs than RECAP's
         # cross-attention, at a higher learning rate.
         export DECODER_NAME=${DECODER_NAME:-Qwen/Qwen2.5-1.5B} EPOCHS=${EPOCHS:-20} \
@@ -321,7 +325,7 @@ if [ "$LOCAL" = 1 ]; then
     log=logs/recap-$job-$(date +%Y%m%d-%H%M%S).log
     if [ "${DRY_RUN:-0}" = 1 ]; then
         echo "bash $script 2>&1 | tee $log"
-        env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT|AUDIO_DIR|HF_HOME)=' | sort
+        env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|LAYER_MERGE|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT|AUDIO_DIR|HF_HOME)=' | sort
         exit 0
     fi
     echo "log: $log"
@@ -336,7 +340,7 @@ if [ -n "${NOTIFY_EMAIL:-}" ]; then
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then
     printf 'sbatch'; printf ' %q' "${args[@]}" "$@" "$script"; echo
-    env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT)=' | sort
+    env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|LAYER_MERGE|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT)=' | sort
     exit 0
 fi
 sbatch "${args[@]}" "$@" "$script"

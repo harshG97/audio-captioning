@@ -41,6 +41,9 @@ LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", 
 LORA_TARGET_SETS = {"all": LORA_TARGETS, "attn": LORA_TARGETS[:4]}
 AUDIO_MERGES = ("mean", "concat")
 LAYER_MIX_PARAMETER = "projector.layer_weights"   # the weights that mix several encoder layers
+# What the projector does with several encoder layers: blend them into one
+# vector with learned weights ("mix"), or keep them side by side ("concat").
+LAYER_MERGES = ("mix", "concat")
 
 
 class AudioPrefixConfig(PretrainedConfig):
@@ -50,8 +53,11 @@ class AudioPrefixConfig(PretrainedConfig):
                  audio_pool: int = 4, lora_r: int = 16, lora_alpha: int = 32,
                  lora_dropout: float = 0.05, lora_targets=LORA_TARGETS,
                  llm_revision: Optional[str] = None, audio_merge: str = "mean",
-                 feature_layers=None, **kwargs):
+                 feature_layers=None, layer_merge: str = "mix", **kwargs):
         super().__init__(**kwargs)
+        if layer_merge not in LAYER_MERGES:
+            raise ValueError(f"layer_merge must be one of {LAYER_MERGES} (got {layer_merge!r})")
+        self.layer_merge = layer_merge
         # Encoder layers stored side by side in the features (e.g. [4, 8, 12]
         # from extract_beats_features.py --layers); empty for a single layer.
         # feature_width is the width of one layer.
@@ -80,30 +86,39 @@ class AudioProjector(nn.Module):
     value), followed by LayerNorm and a 2-layer MLP.
 
     With n_layers > 1 the input holds that many encoder layers side by side,
-    (B, T, n_layers * feature_width). Each is normalised and they are mixed
-    into one with learned weights (softmax of layer_weights, equal at the
-    start), which also shows which layers the model came to rely on."""
+    (B, T, n_layers * feature_width), and each is normalised. layer_merge
+    "mix" then blends them into one vector with learned weights (softmax of
+    layer_weights, equal at the start), which also shows which layers the
+    model came to rely on. "concat" keeps them side by side, so the MLP reads
+    every layer separately; its input is then n_layers times as wide."""
 
     def __init__(self, feature_width: int, llm_width: int, pool: int, merge: str = "mean",
-                 n_layers: int = 1):
+                 n_layers: int = 1, layer_merge: str = "mix"):
         super().__init__()
+        if layer_merge not in LAYER_MERGES:
+            raise ValueError(f"layer_merge must be one of {LAYER_MERGES} (got {layer_merge!r})")
         self.feature_width = feature_width
         self.n_layers = n_layers
-        if n_layers > 1:
+        self.layer_merge = layer_merge
+        if n_layers > 1 and layer_merge == "mix":
             self.layer_weights = nn.Parameter(torch.zeros(n_layers))
+        # Width of one feature vector after the layers are merged.
+        merged_width = feature_width * n_layers if layer_merge == "concat" else feature_width
         if pool < 1:
             raise ValueError(f"audio_pool must be at least 1 (got {pool})")
         if merge not in AUDIO_MERGES:
             raise ValueError(f"merge must be one of {AUDIO_MERGES} (got {merge!r})")
         self.pool = pool
         self.merge = merge
-        width = feature_width * pool if merge == "concat" else feature_width
+        width = merged_width * pool if merge == "concat" else merged_width
         self.norm = nn.LayerNorm(width)
         self.mlp = nn.Sequential(nn.Linear(width, llm_width), nn.GELU(),
                                  nn.Linear(llm_width, llm_width))
 
     def layer_mix(self) -> torch.Tensor:
         """The share of each stored layer in the mix (sums to 1)."""
+        if self.n_layers < 2 or self.layer_merge != "mix":
+            raise ValueError("there is a layer mix only for several layers merged with 'mix'")
         return torch.softmax(self.layer_weights.float(), dim=0)
 
     def forward(self, feats: torch.Tensor) -> torch.Tensor:
@@ -113,7 +128,10 @@ class AudioProjector(nn.Module):
         if self.n_layers > 1:
             layers = feats.reshape(*feats.shape[:2], self.n_layers, self.feature_width)
             layers = F.layer_norm(layers, (self.feature_width,))
-            feats = (layers * self.layer_mix().to(layers.dtype).view(1, 1, -1, 1)).sum(dim=2)
+            if self.layer_merge == "mix":
+                feats = (layers * self.layer_mix().to(layers.dtype).view(1, 1, -1, 1)).sum(dim=2)
+            else:
+                feats = layers.reshape(*feats.shape[:2], self.n_layers * self.feature_width)
         b, t, d = feats.shape
         if t % self.pool:
             raise ValueError(f"{t} feature vectors per clip do not split into groups of {self.pool}")
@@ -140,7 +158,8 @@ class AudioPrefixLM(PreTrainedModel):
         self.llm = get_peft_model(base, lora)
         self.projector = AudioProjector(config.feature_width, base.config.hidden_size, config.audio_pool,
                                         getattr(config, "audio_merge", "mean"),
-                                        n_layers=max(1, len(getattr(config, "feature_layers", None) or [])))
+                                        n_layers=max(1, len(getattr(config, "feature_layers", None) or [])),
+                                        layer_merge=getattr(config, "layer_merge", "mix"))
 
     # ---- inputs -------------------------------------------------------------
 
@@ -226,7 +245,7 @@ class AudioPrefixLM(PreTrainedModel):
 
 def build_prefix_lm(llm_name: str, feature_width: int, audio_pool: int = 4, lora_r: int = 16,
                     lora_alpha: int = 32, lora_dropout: float = 0.05, audio_merge: str = "mean",
-                    lora_targets: str = "all", feature_layers=None):
+                    lora_targets: str = "all", feature_layers=None, layer_merge: str = "mix"):
     """Model and tokenizer for training. The start token (fed after the audio)
     and the end token are the tokenizer's EOS, as for a document boundary."""
     tokenizer = AutoTokenizer.from_pretrained(llm_name)
@@ -234,7 +253,7 @@ def build_prefix_lm(llm_name: str, feature_width: int, audio_pool: int = 4, lora
         tokenizer.pad_token = tokenizer.eos_token
     config = AudioPrefixConfig(llm_name=llm_name, feature_width=feature_width, audio_pool=audio_pool,
                                audio_merge=audio_merge, lora_targets=LORA_TARGET_SETS[lora_targets],
-                               feature_layers=feature_layers,
+                               feature_layers=feature_layers, layer_merge=layer_merge,
                                lora_r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout,
                                decoder_start_token_id=tokenizer.eos_token_id,
                                eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id)
@@ -245,7 +264,9 @@ def build_prefix_lm(llm_name: str, feature_width: int, audio_pool: int = 4, lora
     print(f"[prefix_lm] {llm_name}: trainable {trained:,} / {total:,} parameters "
           f"(projector + LoRA r={lora_r} on {lora_targets}); audio tokens: {audio_merge} of {audio_pool}; "
           f"revision {model.config.llm_revision or 'local'}"
-          + (f"; encoder layers {feature_layers}" if feature_layers else ""))
+          + (f"; encoder layers {feature_layers}" if feature_layers else "")
+          + (f" ({'side by side' if layer_merge == 'concat' else 'mixed'})"
+             if feature_layers and len(feature_layers) > 1 else ""))
     return model, tokenizer
 
 

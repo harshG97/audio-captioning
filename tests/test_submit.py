@@ -22,7 +22,7 @@ CLEARED = ["FEAT_DIR", "CACHE_DIR", "ENCODER_NAME", "DECODER_NAME", "RUN_NAME",
            "BEATS_CKPT", "POOL", "DATA_DIR", "MATCH_FEAT_DIR",
            "TRAIN_DIR", "EMB_DIR", "DATASTORE_DIR", "CAP", "DROP_PCT", "ARCH", "LR",
            "AUDIO_POOL", "AUDIO_MERGE", "LORA_R", "LORA_TARGETS", "LORA_DROPOUT", "PROJ_LR", "LORA_WARMUP",
-           "LABELS", "LABELS_DIR", "ZERO_AUDIO", "LAYERS"]
+           "LABELS", "LABELS_DIR", "ZERO_AUDIO", "LAYERS", "LAYER_MERGE"]
 
 
 def submit(job, tmp_path, **env_vars):
@@ -271,3 +271,13 @@ def test_labels_settings_are_checked_and_passed_on(tmp_path):
     assert result.returncode != 0 and "only applies to beats-features" in result.stderr
     result = submit("beats-features", tmp_path, BEATS_CKPT="b.pt", LAYERS="4-12", FEAT_DIR=tmp_path / "fl")
     assert result.returncode != 0 and "LAYERS must be" in result.stderr
+
+
+def test_layer_merge_shows_in_the_run_name_and_is_checked(tmp_path):
+    got = settings(submit("run-c", tmp_path, ARCH="prefix", LAYER_MERGE="concat", PROJ_LR="1e-3",
+                          FEAT_DIR=tmp_path / "l", TAG="l4-8-12"))
+    assert got["RUN_NAME"] == "c_paper_k0_prefix_plr1e-3_lcat_l4-8-12_s42" and got["LAYER_MERGE"] == "concat"
+    assert settings(submit("run-c", tmp_path, ARCH="prefix", LAYER_MERGE="mix"))["RUN_NAME"] == "c_paper_k0_prefix_s42"
+    assert submit("run-c", tmp_path, ARCH="prefix", LAYER_MERGE="sum").returncode != 0
+    result = submit("run-c", tmp_path, LAYER_MERGE="concat")                  # a GPT-2 run
+    assert result.returncode != 0 and "only applies with ARCH=prefix" in result.stderr
