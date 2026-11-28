@@ -281,3 +281,14 @@ def test_layer_merge_shows_in_the_run_name_and_is_checked(tmp_path):
     assert submit("run-c", tmp_path, ARCH="prefix", LAYER_MERGE="sum").returncode != 0
     result = submit("run-c", tmp_path, LAYER_MERGE="concat")                  # a GPT-2 run
     assert result.returncode != 0 and "only applies with ARCH=prefix" in result.stderr
+    # Features that are already there are checked at submission, not hours later.
+    one, three = tmp_path / "one", tmp_path / "three"
+    for folder, encoder in ((one, "beats b.pt pool=4"), (three, "beats b.pt pool=4 layers=4,8,12"),
+                            (tmp_path / "single", "beats b.pt pool=4 layers=8")):
+        folder.mkdir()
+        (folder / "encoder.txt").write_text(encoder + "\n")
+    for folder in (one, tmp_path / "single"):
+        result = submit("run-c", tmp_path, ARCH="prefix", LAYER_MERGE="concat", FEAT_DIR=folder, TAG="x")
+        assert result.returncode != 0 and "holds one encoder layer" in result.stderr
+    assert submit("run-c", tmp_path, ARCH="prefix", LAYER_MERGE="concat", FEAT_DIR=three, TAG="x").returncode == 0
+    assert submit("run-c", tmp_path, ARCH="prefix", FEAT_DIR=one, TAG="x").returncode == 0       # blending: no check

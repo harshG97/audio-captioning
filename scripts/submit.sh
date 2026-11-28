@@ -255,6 +255,13 @@ if [ -n "${LAYERS:-}" ]; then
     [ "$job" = beats-features ] || { echo "LAYERS only applies to beats-features; a training job reads the layers from FEAT_DIR" >&2; exit 1; }
     [[ $LAYERS =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "LAYERS must be numbers separated by commas, e.g. 4,8,12 (got $LAYERS)" >&2; exit 1; }
 fi
+# LAYER_MERGE=concat needs features with several layers. The job checks this
+# when it starts; say so now if the features are already there to look at.
+if [ "${LAYER_MERGE:-mix}" = concat ] && [ -f "$FEAT_DIR/encoder.txt" ] \
+   && ! grep -q 'layers=[0-9][0-9]*,' "$FEAT_DIR/encoder.txt"; then
+    echo "LAYER_MERGE=concat: $FEAT_DIR holds one encoder layer ($(cat "$FEAT_DIR/encoder.txt")); use features made with LAYERS=4,8,12" >&2
+    exit 1
+fi
 
 if [ -n "${RESUME_FROM:-}" ]; then
     for f in trainer_state.json optimizer.pt scheduler.pt; do

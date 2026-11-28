@@ -748,6 +748,10 @@ def test_projector_keeps_layers_side_by_side():
     swapped = torch.cat([b, a, c], dim=-1)
     assert not torch.allclose(proj(swapped), out, atol=1e-3)
     assert torch.allclose(mix(swapped), mix(feats), atol=1e-5)
+    # Every layer reaches the MLP: each third of its first layer gets a gradient.
+    proj(feats).sum().backward()
+    grad = proj.mlp[0].weight.grad
+    assert all(grad[:, i * FEAT:(i + 1) * FEAT].abs().sum() > 0 for i in range(3))
     # A layer's scale does not matter (each is normalised), its content does.
     assert torch.allclose(proj(torch.cat([a * 7, b, c], dim=-1)), out, atol=1e-4)
     assert not torch.allclose(proj(torch.cat([a, b, torch.randn_like(c)], dim=-1)), out, atol=1e-3)
