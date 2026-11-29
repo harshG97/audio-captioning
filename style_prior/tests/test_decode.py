@@ -148,6 +148,63 @@ def test_the_fusion_changes_captions_and_the_settings_differ(decoded):
     assert strong["short", "zero"] != strong["short", "lm"]
 
 
+def test_each_setting_is_given_the_right_models_and_weights(world, style_lms, tokenizer, tmp_path, clean_env,
+                                                            monkeypatch):
+    """What decode.py hands to the fusion for every prior: which language
+    model steers, what is subtracted, the weights, and where each model's
+    context starts."""
+    from style_prior import fusion
+    from style_prior.lm_format import lm_prefix_ids, run_start_id
+    from style_prior.tests.conftest import ENC_LEN, HIDDEN
+    loaded, made = {}, []
+    real_load = decode.load_style_lm
+
+    def load(lm_dir, device):
+        result = real_load(lm_dir, device)
+        loaded[Path(lm_dir).name] = result[0]
+        return result
+
+    class Recording(fusion.PriorSwapLogitsProcessor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    captioners = []
+    real_captioner = decode.Captioner
+
+    def captioner(*args):
+        captioners.append(real_captioner(*args))
+        return captioners[-1]
+
+    monkeypatch.setattr(decode, "load_style_lm", load)
+    monkeypatch.setattr(decode, "PriorSwapLogitsProcessor", Recording)
+    monkeypatch.setattr(decode, "Captioner", captioner)
+    run = copy_run(world, tmp_path)
+    run_decode(run, world, "--sets", world["sets"][0], "--target_lm", style_lms["short"],
+               "--prior", "none", "zero", "lm", "--prior_lm", style_lms["all"],
+               "--a", "0.4", "--b", "0.7", "--alpha", "0.2")
+
+    prefix = lm_prefix_ids(tokenizer, run_start_id(str(run), tokenizer))
+    by_prior = {"none": made[0:3], "zero": made[3:6], "lm": made[6:9]}      # 3 val clips per setting
+    assert len(made) == 9
+    for prior, processors in by_prior.items():
+        assert len({id(p) for p in processors}) == 3                        # a new processor for every clip
+        for p in processors:
+            assert (p.b, p.alpha, p.eos_id) == (0.7, 0.2, tokenizer.eos_token_id)
+            assert p.a == (0.0 if prior == "none" else 0.4)
+            assert isinstance(p.target, fusion.LMScorer) and p.target.lm is loaded["short"]
+            # No retrieval: the LM's context is exactly the captioner's decoder input.
+            assert p.target.prefix_ids == prefix and p.target.suffix_start == len(prefix)
+    assert all(p.prior is None for p in by_prior["none"])
+    for p in by_prior["zero"]:
+        assert isinstance(p.prior, fusion.ZeroAudioScorer)
+        assert p.prior.captioner is captioners[0].model and p.prior.feature_shape == (ENC_LEN, HIDDEN)
+    for p in by_prior["lm"]:
+        assert isinstance(p.prior, fusion.LMScorer) and p.prior.lm is loaded["all"]
+        assert p.prior.prefix_ids == prefix and p.prior.suffix_start == len(prefix)
+    assert loaded["all"] is not loaded["short"]
+
+
 def test_a_second_pass_decodes_nothing_and_adds_only_what_is_new(decoded, world, style_lms, capsys):
     before = {p: p.stat().st_mtime_ns for p in (decoded / "style_prior").rglob("*.json")}
     run_decode(decoded, world, "--target_lm", style_lms["short"], "--prior", "none", "--b", "0.5", "1")

@@ -117,6 +117,14 @@ already gains or loses is not the language model's doing.
 * **Only plausible words.** A token can be chosen only if the captioner gives
   it at least `ALPHA` (0.1) times the probability of its top token. Without
   that limit, subtracting the prior rewards words the prior finds absurd.
+* **Beam search over real captions only.** With that limit there are often
+  fewer allowed next tokens than beam search has beams, and it fills the spare
+  beams with copies of the best beam or with disallowed tokens. Left alone,
+  those fillers count as finished captions and stop the search early. The
+  code tracks which beams are real: a filler cannot end and is scored far
+  below any caption. A test compares the result with a separate
+  implementation of beam search over the allowed tokens. Both the fusion and
+  the "allowed tokens only" control decode this way.
 * **No mixed results.** A results folder records its inputs and its language
   models, and refuses results made with others.
 * **No evaluation captions in the style sets.** Building the sets stops if a

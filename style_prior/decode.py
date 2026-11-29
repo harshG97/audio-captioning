@@ -396,7 +396,7 @@ def main(argv=None) -> None:
 
     # 3. The limit on which tokens can be chosen, on its own.
     run_config(out / "mask", f"alpha{fmt(args.alpha)}", f"allowed tokens only, alpha {fmt(args.alpha)}",
-               lambda shape, start: PlausibleOnlyLogitsProcessor(args.alpha))
+               lambda shape, start: PlausibleOnlyLogitsProcessor(args.alpha, captioner.eos_id))
 
     # 4. Fusion.
     prior_lm = prior_info = None
@@ -426,7 +426,8 @@ def main(argv=None) -> None:
                     elif prior == "lm":
                         source = LMScorer(prior_lm, prefix, start)
                     target = LMScorer(target_lm, prefix, start) if b > 0 else None
-                    return PriorSwapLogitsProcessor(target=target, prior=source, a=a, b=b, alpha=args.alpha)
+                    return PriorSwapLogitsProcessor(captioner.eos_id, target=target, prior=source, a=a, b=b,
+                                                    alpha=args.alpha)
                 run_config(folder, f"a{fmt(a)}_b{fmt(b)}", f"{lm_name} / prior {prior} / a={fmt(a)} b={fmt(b)}", make)
         del target_lm
     print(f"=== all done  {time.strftime('%c')}")
