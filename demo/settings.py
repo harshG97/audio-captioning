@@ -20,4 +20,4 @@ EXAMPLE_CLIPS = ("dxow2DcTrwk_70", "9dLLsZVRSZI_110", "0ury8KHQdL4_480")
 # Where the demo lives on Hugging Face: the private model repo that holds the
 # assets folder, and the Space that serves the page.
 ASSETS_REPO = "harshg97/audio-captioning-weights"
-SPACE_REPO = "harshg97/audio-captioning-demo"
+SPACE_REPO = "harshg97/hearsay"

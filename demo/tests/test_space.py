@@ -37,7 +37,7 @@ def files_of(folder):
 
 
 def test_settings_name_the_two_repos():
-    assert ASSETS_REPO == "harshg97/audio-captioning-weights" and SPACE_REPO == "harshg97/audio-captioning-demo"
+    assert ASSETS_REPO == "harshg97/audio-captioning-weights" and SPACE_REPO == "harshg97/hearsay"
 
 
 def test_folder_holds_the_page_what_it_imports_and_four_written_files(space):

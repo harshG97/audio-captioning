@@ -99,8 +99,8 @@ too short, unreadable or silent costs no GPU time.
 
 ## Putting it on a Hugging Face Space
 
-Two repos on Hugging Face: a private model repo with the assets folder, and a
-Gradio Space on ZeroGPU with the code. Their names are in `settings.py`.
+Two repos on Hugging Face: a private model repo with the assets folder
+(`settings.py` names it), and a Gradio Space on ZeroGPU with the code.
 
 1. Upload the assets folder (on PACE, after `huggingface-cli login` with a
    token that may write):
@@ -119,8 +119,12 @@ Gradio Space on ZeroGPU with the code. Their names are in `settings.py`.
 
    ```bash
    python -m demo.build_space --out ~/scratch/recap/demo_space --assets ~/scratch/recap/demo_assets
-   huggingface-cli upload harshg97/audio-captioning-demo ~/scratch/recap/demo_space . --repo-type space
+   python -c "import os; from huggingface_hub import upload_folder; print(upload_folder(repo_id='harshg97/hearsay', repo_type='space', folder_path=os.path.expanduser('~/scratch/recap/demo_space')))"
    ```
+
+   The upload goes through `upload_folder` because `hf upload` first asks to
+   create the Space, and for a free account that request is refused with a
+   payment error even when the Space exists.
 
 `build_space.py` copies `demo/app.py` and every project file it imports
 (found from the import statements), the AudioSet class names, and the licence

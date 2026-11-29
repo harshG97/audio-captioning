@@ -15,6 +15,9 @@ except ImportError:
     spaces = None
 
 import argparse
+import os
+import shutil
+import tempfile
 from typing import Callable, Mapping, Optional
 
 import gradio as gr
@@ -112,6 +115,24 @@ def build(beats: Beats, captioners: Mapping[str, Captioner], examples: list[dict
     return page
 
 
+def served_copies(examples: list[dict]) -> tuple[list[dict], str]:
+    """The examples with their clips copied into a folder of their own, and that folder.
+
+    Gradio hands a file to the page as it is only when the file really lies in
+    a folder declared static. A download from the Hugging Face Hub is a link
+    into another folder, so it does not count: the players would get copies
+    in the upload cache, and "Use this clip" is refused because the file is
+    outside the working and the temporary folder. Real copies avoid both.
+    """
+    folder = tempfile.mkdtemp(prefix="demo-examples-")
+    copies = []
+    for example in examples:
+        target = os.path.join(folder, os.path.basename(example["file"]))
+        shutil.copyfile(example["file"], target)            # follows the link: a real file
+        copies.append({**example, "file": target})
+    return copies, folder
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description="Serve the captioning page.")
     p.add_argument("--share", action="store_true", help="Also give a public gradio.live link (72 hours)")
@@ -123,12 +144,12 @@ def main(argv=None) -> None:
     folder = demo_assets.find_assets()
     device = torch.device(args.device) if args.device else best_device()
     beats, captioners = demo_assets.load_models(folder, device)
-    examples = demo_assets.load_examples(folder)
+    examples, examples_folder = served_copies(demo_assets.load_examples(folder))
     penalty = float(demo_assets.read_info(folder)["length_penalty"])
     gpu = spaces.GPU(duration=GPU_SECONDS) if spaces is not None else None
     print(f"assets: {folder}  device: {device}  length penalty: {penalty:g}  examples: {len(examples)}")
-    # The example clips are served from the assets folder, where the cleanup of uploads cannot reach them.
-    gr.set_static_paths([str(folder / "examples")])
+    # Served as they are from their own folder, where the cleanup of uploads does not reach them.
+    gr.set_static_paths([examples_folder])
     page = build(beats, captioners, examples, penalty, gpu)
     page.launch(share=args.share, server_name=args.host, server_port=args.port, max_file_size=MAX_UPLOAD, css=CSS)
 

@@ -1,7 +1,10 @@
 """The page. Needs Gradio, which the training environment does not have: there
 these tests are skipped and the rest of the suite runs."""
+import asyncio
 import json
 import shutil
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -265,8 +268,11 @@ def test_main_serves_the_assets_with_their_own_length_penalty(assets, world, tmp
     assert (built["gpu"] is None) == (app.spaces is None)
     assert launched["kwargs"] == {"share": True, "server_name": None, "server_port": 7999,
                                   "max_file_size": app.MAX_UPLOAD, "css": app.CSS}
-    players = components(launched["page"], "audio")[1:]
-    assert [p["value"]["path"] for p in players] == [str(copy / "examples" / f"{c}.wav") for c in EXAMPLES]
+    players = [p["value"]["path"] for p in components(launched["page"], "audio")[1:]]
+    assert [Path(p).name for p in players] == [f"{c}.wav" for c in EXAMPLES]
+    assert len({Path(p).parent for p in players}) == 1 and Path(players[0]).parent != copy / "examples"
+    for p, c in zip(players, EXAMPLES):             # real copies in a folder of their own
+        assert not Path(p).is_symlink() and Path(p).read_bytes() == (copy / "examples" / f"{c}.wav").read_bytes()
     assert "length penalty: 0" in capsys.readouterr().out
 
 
@@ -275,3 +281,57 @@ def test_main_refuses_without_assets(monkeypatch):
     monkeypatch.delenv("DEMO_ASSETS_REPO", raising=False)
     with pytest.raises(SystemExit, match="set DEMO_ASSETS"):
         app.main([])
+
+
+def linked_like_a_hub_download(assets, root):
+    """A copy of the assets laid out as huggingface_hub lays out a download:
+    every file is a link into another folder."""
+    blobs, snapshot = root / "blobs", root / "snapshots" / "0123abcd"
+    blobs.mkdir(parents=True)
+    for n, f in enumerate(sorted(p for p in assets.rglob("*") if p.is_file())):
+        shutil.copy(f, blobs / f"blob{n}")
+        link = snapshot / f.relative_to(assets)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(blobs / f"blob{n}")
+    return snapshot
+
+
+def test_examples_from_a_hub_download_are_played_and_loaded_into_the_input(assets, tmp_path, monkeypatch):
+    """On the Space the assets are links in ~/.cache, outside the working and the
+    temporary folder. Gradio refuses to hand such a file to the page unless it is
+    served as a static file, and a link whose target lies elsewhere is not one."""
+    from urllib.request import urlopen
+
+    from gradio import utils
+    from gradio.context import LocalContext
+    system_tmp = tmp_path / "system_tmp"
+    system_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_tmp))       # so that the assets are outside it
+    snapshot = linked_like_a_hub_download(assets, tmp_path / "hub")
+    monkeypatch.setenv("DEMO_ASSETS", str(snapshot))
+    started = {}
+    real_launch = gr.Blocks.launch
+    def launch(self, **kwargs):
+        started["page"] = self
+        started["url"] = real_launch(self, prevent_thread_lock=True, quiet=True, **{
+            k: v for k, v in kwargs.items() if k in ("max_file_size", "css")})[1]
+    monkeypatch.setattr(gr.Blocks, "launch", launch)
+    app.main(["--device", "cpu"])
+    page, url = started["page"], started["url"].rstrip("/")
+    try:
+        originals = [(assets / "examples" / f"{c}.wav").read_bytes() for c in EXAMPLES]
+        players = [p["value"] for p in components(page, "audio")[1:]]
+        for value, original in zip(players, originals):
+            assert utils.is_static_file(value["path"])              # served as it is: not copied, not cleaned up
+            with urlopen(url + value["url"]) as response:
+                assert response.read() == original
+        clip_input = [b for b in page.blocks.values() if type(b).__name__ == "Audio"][0]
+        loads = [f for f in page.fns.values() if not f.inputs and f.outputs == [clip_input]]
+        assert len(loads) == len(EXAMPLES)
+        LocalContext.blocks.set(page)
+        for load, original in zip(loads, originals):                # what a click on "Use this clip" runs
+            (sent,) = asyncio.run(page.postprocess_data(load, load.fn(), None))
+            with urlopen(url + sent["url"]) as response:
+                assert response.read() == original
+    finally:
+        page.close()
