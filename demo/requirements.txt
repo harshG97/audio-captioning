@@ -1,0 +1,7 @@
+# What the page (demo/app.py) needs on top of the project's requirements.txt.
+# Training, evaluation and building the assets on the cluster do not need it.
+#
+# transformers 4.45.2 needs huggingface_hub below 1.0, and with that limit pip
+# picks a Gradio 6 that still supports it (tested with 6.17.3).
+gradio>=6,<7
+huggingface_hub<1.0

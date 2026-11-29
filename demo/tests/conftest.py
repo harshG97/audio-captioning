@@ -193,6 +193,31 @@ def captioners(world):
             "prefix": Captioner(str(world["prefix"]), torch.device("cpu"))}
 
 
+EXAMPLES = ("bbb_30", "ccc_5", "ddd_10")       # 10 s, 3 s (repeated), a little over 10 s
+
+
+def build_assets(world, out, *more):
+    """Run demo/prepare_assets.py on the tiny world: the cross-attention run
+    stands in for GPT-2 medium, the prefix run for Qwen."""
+    import demo.prepare_assets as prepare
+    prepare.main(["--runs", f"gpt2-medium={world['xattn']}", f"qwen={world['prefix']}",
+                  "--audio_dir", str(world["audio"]), "--beats_checkpoint", world["beats"], "--out", str(out),
+                  "--clips", *EXAMPLES, "--device", "cpu", *more])
+    return out
+
+
+@pytest.fixture(scope="session")
+def assets(world, tmp_path_factory):
+    return build_assets(world, tmp_path_factory.mktemp("assets") / "demo_assets")
+
+
+@pytest.fixture(scope="session")
+def loaded(assets):
+    """(beats, captioners) loaded from the assets folder, as the page loads them."""
+    from demo.assets import load_models
+    return load_models(assets, torch.device("cpu"))
+
+
 @pytest.fixture
 def clean_env(monkeypatch):
     """A shell with a training job's folders still exported, as on the cluster."""

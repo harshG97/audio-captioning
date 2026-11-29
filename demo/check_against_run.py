@@ -32,26 +32,13 @@ import numpy as np
 import torch
 
 from demo.audio import AudioError, load_audio, windows
-from demo.models import Beats, Captioner
+from demo.models import Beats, Captioner, read_encoder
 from model.device import best_device
 from style_prior import run_settings
 
 MIN_SAME = 0.95             # share of clips that must agree, as in the decode job
 FEATURE_TOLERANCE = 1e-3    # relative difference of a clip's features that still counts as the same
 PROBABILITY_TOLERANCE = 2e-3
-
-
-def read_encoder(feat_dir: str) -> tuple[str, int]:
-    """(checkpoint file name, pool) the features were made with, from encoder.txt."""
-    path = Path(feat_dir, "encoder.txt")
-    if not path.is_file():
-        raise SystemExit(f"{feat_dir} has no encoder.txt: not a BEATs features folder made by the beats-features job")
-    words = path.read_text().split()
-    if len(words) < 3 or words[0] != "beats" or not words[2].startswith("pool="):
-        raise SystemExit(f"cannot read {path}: {path.read_text().strip()!r}")
-    if any(w.startswith("layers=") for w in words):
-        raise SystemExit(f"{feat_dir} holds several BEATs layers; the demo makes single-layer features only")
-    return words[1], int(words[2][5:])
 
 
 def own_captions(run_dir: str, split: str, penalty: str) -> Path:

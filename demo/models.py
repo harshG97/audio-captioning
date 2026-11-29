@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -28,6 +29,21 @@ NUM_BEAMS = 3
 MAX_NEW_TOKENS = 60
 MAX_PROMPT_LENGTH = 126
 LABELS_KEPT = 10            # as data/build_sound_labels.py keeps per clip
+
+
+def read_encoder(folder) -> tuple[str, int]:
+    """(checkpoint file name, pool) from the encoder.txt of a features folder:
+    the line the features job writes, e.g. 'beats <checkpoint>.pt pool=4'."""
+    path = Path(folder, "encoder.txt")
+    if not path.is_file():
+        raise SystemExit(f"{folder} has no encoder.txt, the file that says which BEATs checkpoint and pooling "
+                         "the features were made with")
+    words = path.read_text().split()
+    if len(words) < 3 or words[0] != "beats" or not words[2].startswith("pool="):
+        raise SystemExit(f"cannot read {path}: {path.read_text().strip()!r}")
+    if any(w.startswith("layers=") for w in words):
+        raise SystemExit(f"{folder} holds several BEATs layers; the demo makes single-layer features only")
+    return words[1], int(words[2][5:])
 
 
 class Beats:

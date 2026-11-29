@@ -5,9 +5,20 @@ from two trained models side by side. This folder is kept apart from the rest
 of the project: it imports from the main code and nothing in the main code
 imports it. Run everything from the repo root.
 
-**Status: phase 0.** The audio-to-caption path and the check against the
-finished runs are here. The page itself, the examples and the Hugging Face
-Space come next.
+**Status: phase 1.** The audio-to-caption path, the check against the finished
+runs (passed on PACE), the assets folder and the page are here. Putting it on
+a Hugging Face Space comes next.
+
+## What the visitor sees
+
+* A place to record or upload a clip, and a Caption button.
+* For each 10-second part: the time, and one caption per model, side by side.
+* For a clip of more than one part: one line per model for the whole clip,
+  the parts joined in order ("a, followed by b, then c"; a caption that only
+  repeats the one before it is said once).
+* The sound tags both models were given, and a note when the clip was cut,
+  repeated, or partly silent.
+* Three selected AudioCaps test clips with both models' captions.
 
 ## What a clip goes through
 
@@ -46,19 +57,67 @@ demo runs, 50 test clips including the three example clips, length penalties
 The run's folders are read from its `settings.txt`, never from `FEAT_DIR` in
 the shell (it uses `style_prior/run_settings.py` for that).
 
+## The assets folder
+
+Everything the page needs besides the code: the two runs' weights, config and
+tokenizer, the BEATs checkpoint, and the three example clips with their
+captions. Build it on PACE, from the repo root:
+
+```bash
+BEATS_CKPT=<the BEATs .pt the features were made with> \
+sbatch -A "$RECAP_ACCOUNT" -q "${RECAP_QOS:-inferno}" --gres="gpu:${RECAP_GPU:-a100}:1" demo/phoenix_assets.sbatch
+```
+
+It writes `~/scratch/recap/demo_assets` (set `OUT` for another place; the
+folder must be new or empty). After copying, it loads the models from the copy
+and captions the example clips. Each caption must be the one the run itself
+wrote for that clip at the page's length penalty, or the job fails and the
+folder stays unfinished (no `assets.json`). The log ends in `DONE` with the
+size of each part.
+
+The Qwen folder holds only the trained parts (projector and LoRA). The base
+model is downloaded from the Hugging Face Hub by the name and revision in its
+config.
+
+## Running the page
+
+The page needs Gradio, which the training environment does not have. In an
+environment with the project's requirements:
+
+```bash
+pip install -r demo/requirements.txt
+DEMO_ASSETS=<assets folder> python -m demo.app            # add --share for a public link
+```
+
+`DEMO_ASSETS_REPO=<user>/<model repo>` (with `HF_TOKEN` for a private one)
+downloads the folder from the Hub instead. The length penalty comes from the
+folder's `assets.json`, the one its examples were captioned with.
+
+A clip is read and checked before the models are asked for, so a clip that is
+too short, unreadable or silent costs no GPU time.
+
 ## Limits
 
 * Runs without retrieval and with single-layer BEATs features only. Others are
   refused when loaded.
-* The three example clips and the page's length penalty are choices for the
-  demo. Reported results use length penalty 0.
+* The three example clips and the page's length penalty (`settings.py`) are
+  choices for the demo. Reported results use length penalty 0.
+* The one line for a whole clip joins the parts' captions with fixed words. It
+  is not a caption a model wrote for the whole clip.
+* Uploads are deleted by the page within 40 minutes. What a hosting service
+  logs is outside the page's hands.
 
 ## Files
 
 | file | what it does |
 |---|---|
+| `settings.py` | the two models, their runs, the page's length penalty, the example clips |
 | `audio.py` | read a file, cut it into 10-second windows, flag silence |
 | `models.py` | BEATs with its label classifier; a captioner loaded from a run folder |
 | `caption.py` | a clip in, one row per window out |
+| `summary.py` | rows in, what the page shows out (table, one line, sounds, notes) |
+| `assets.py` | find, check and load the assets folder |
+| `prepare_assets.py`, `phoenix_assets.sbatch` | build the assets folder from the runs, and its Slurm job |
+| `app.py`, `requirements.txt` | the page (Gradio) and what it needs installed |
 | `check_against_run.py`, `phoenix_check.sbatch` | the check above and its Slurm job |
-| `tests/` | `python -m pytest demo/tests -q` |
+| `tests/` | `python -m pytest demo/tests -q`; the page's tests are skipped where Gradio is missing |
