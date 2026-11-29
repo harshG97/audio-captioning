@@ -14,6 +14,7 @@ layers.
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.nn import CrossEntropyLoss
 
@@ -138,6 +139,30 @@ class RECAP(PreTrainedModel):
         enc_width = encoder_output_width(self.config.encoder)
         dec_width = self.config.decoder.hidden_size
         self.enc_to_dec_proj = nn.Linear(enc_width, dec_width) if enc_width != dec_width else None
+
+        # Several encoder layers stored side by side in the features
+        # (config.feature_layers, e.g. [4, 8, 12] from
+        # extract_beats_features.py --layers): cross-attention reads them as
+        # one longer sequence, each vector tagged with a learned embedding of
+        # the layer it came from. Without them (the default) nothing is added
+        # and the model is unchanged.
+        self.encoder_width = enc_width
+        self.n_feature_layers = max(1, len(getattr(self.config, "feature_layers", None) or []))
+        self.layer_embedding = (nn.Parameter(torch.zeros(self.n_feature_layers, enc_width))
+                                if self.n_feature_layers > 1 else None)
+
+    def layer_sequence(self, feats: torch.Tensor) -> torch.Tensor:
+        """(B, T, n_layers * width) features holding several encoder layers
+        side by side -> (B, n_layers * T, width): each layer normalised (their
+        scales differ a lot), tagged with its layer embedding, and laid end to
+        end, layer after layer, for cross-attention to pick from."""
+        n, width = self.n_feature_layers, self.encoder_width
+        if feats.shape[-1] != n * width:
+            raise ValueError(f"features are {feats.shape[-1]} wide; expected {n} layers of {width}")
+        b, t, _ = feats.shape
+        layers = F.layer_norm(feats.reshape(b, t, n, width), (width,))
+        layers = layers + self.layer_embedding.to(layers.dtype)
+        return layers.permute(0, 2, 1, 3).reshape(b, n * t, width)
 
     def tie_weights(self):
         # Delegate to the decoder so GPT-2's lm_head ↔ wte tie is
@@ -328,6 +353,8 @@ class RECAP(PreTrainedModel):
             encoder_outputs = BaseModelOutput(encoder_outputs, None)
 
         encoder_hidden_states = encoder_outputs[0]
+        if self.layer_embedding is not None:
+            encoder_hidden_states = self.layer_sequence(encoder_hidden_states)
         if self.enc_to_dec_proj is not None:
             encoder_hidden_states = self.enc_to_dec_proj(encoder_hidden_states)
         encoder_attention_mask = None  # CLAP audio outputs don't carry a padding mask

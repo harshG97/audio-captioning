@@ -336,7 +336,15 @@ learned weights (softmax, equal at the start), then continues as usual. The
 log ends with the learned mix (`[layers] learned mix of encoder layers:
 layer 4: ...`). The mix weights train at their own rate (`--layer_mix_lr`,
 default 1e-3), since at LoRA's rate a handful of numbers would hardly move
-in a few epochs. GPT-2 runs refuse such a folder.
+in a few epochs.
+
+A GPT-2 run (the default `ARCH`) on such a folder gives the layers to its
+cross-attention as one longer sequence: each layer is normalised, every
+vector gets a learned tag for the layer it came from, and the layers are
+laid end to end (3 x 124 = 372 vectors), so the decoder can attend to any
+layer at any position. This adds one small trained tensor (`layer_embedding`,
+3 x 768 numbers). Note that a single-layer GPT-2 run reads layer 12 as
+stored, while here it is normalised like the others.
 
 Blending gives the model one vector per position, an average of the layers.
 `LAYER_MERGE=concat` (run suffix `_lcat`) instead keeps the normalised
@@ -351,6 +359,7 @@ L=$HOME/scratch/recap/features_beats_l4-8-12
 LAYERS=4,8,12 FEAT_DIR=$L BEATS_CKPT=... scripts/submit.sh beats-features
 ARCH=prefix FEAT_DIR=$L TAG=beats-l4-8-12 scripts/submit.sh run-c                      # blended
 ARCH=prefix LAYER_MERGE=concat FEAT_DIR=$L TAG=beats-l4-8-12 scripts/submit.sh run-c   # side by side
+DECODER_NAME=gpt2-medium FEAT_DIR=$L TAG=beats-medium-l4-8-12 scripts/submit.sh run-c  # GPT-2 cross-attention
 ```
 
 Sound labels need the last layer alone, so build them in the single-layer

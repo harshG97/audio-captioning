@@ -51,7 +51,7 @@ ATTENTION_SIZE_TO_REDUCE_FACTOR: dict[float, int] = {
 
 # Substrings that identify the cross-attention sublayer params. Used by
 # both the freeze policy and the optimizer param-group split.
-XATTN_PARAM_KEYS: tuple[str, ...] = ("crossattention", "ln_cross_attn", "enc_to_dec_proj")
+XATTN_PARAM_KEYS: tuple[str, ...] = ("crossattention", "ln_cross_attn", "enc_to_dec_proj", "layer_embedding")
 
 
 def _register_auto_classes_once() -> None:
@@ -153,6 +153,9 @@ def apply_freeze_policy(
     if getattr(model, "enc_to_dec_proj", None) is not None:
         for p in model.enc_to_dec_proj.parameters():
             p.requires_grad = True
+    # The layer tags (only present with several encoder layers) are new too.
+    if getattr(model, "layer_embedding", None) is not None:
+        model.layer_embedding.requires_grad = True
 
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_total = sum(p.numel() for p in model.parameters())
@@ -227,15 +230,21 @@ def build_recap(
     freeze_encoder: bool = True,
     train_decoder: bool = False,
     xattn_zero_init: bool = False,
+    feature_layers=None,
 ) -> Tuple[RECAP, PreTrainedTokenizerBase]:
+    """feature_layers: the encoder layers stored side by side in the features
+    (e.g. [4, 8, 12]); cross-attention then reads all of them as one sequence.
+    Recorded in the config only when given, so other models are unchanged."""
     _register_auto_classes_once()
 
     tokenizer = AutoTokenizer.from_pretrained(decoder_name)
 
+    layer_kwargs = {"feature_layers": [int(x) for x in feature_layers]} if feature_layers else {}
     model = RECAP.from_encoder_decoder_pretrained(
         encoder_pretrained_model_name_or_path=encoder_name,
         decoder_pretrained_model_name_or_path=decoder_name,
         cross_attention_reduce_factor=cross_attention_reduce_factor,
+        **layer_kwargs,
     )
 
     if xattn_zero_init:

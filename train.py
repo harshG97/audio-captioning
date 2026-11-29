@@ -50,9 +50,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--audio_pool", type=int, default=4,
                    help="prefix: average this many feature vectors per audio token (default 4).")
     p.add_argument("--feature_layers", type=str, default=None,
-                   help="prefix: the encoder layers stored side by side in the features, e.g. "
-                        "4,8,12 (as given to extract_beats_features.py --layers). The "
-                        "projector mixes them with learned weights. Default: one layer.")
+                   help="The encoder layers stored side by side in the features, e.g. 4,8,12 "
+                        "(as given to extract_beats_features.py --layers). The prefix model's "
+                        "projector merges them (--layer_merge); the cross-attention model "
+                        "reads them as one longer sequence. Default: one layer.")
     p.add_argument("--audio_merge", choices=list(AUDIO_MERGES), default="mean",
                    help="prefix: how each group of --audio_pool vectors becomes one audio token: "
                         "mean (default) averages them, concat places them side by side.")
@@ -236,7 +237,7 @@ def parse_args() -> argparse.Namespace:
         args.feature_layers = [int(x) for x in args.feature_layers.split(",")] if args.feature_layers else []
     except ValueError:
         p.error("--feature_layers must be numbers separated by commas, e.g. 4,8,12")
-    prefix_only = {"--feature_layers": bool(args.feature_layers), "--audio_pool": args.audio_pool != 4, "--audio_merge": args.audio_merge != "mean",
+    prefix_only = {"--audio_pool": args.audio_pool != 4, "--audio_merge": args.audio_merge != "mean",
                    "--lora_r": args.lora_r != 16, "--lora_alpha": args.lora_alpha is not None,
                    "--lora_dropout": args.lora_dropout != 0.05, "--lora_targets": args.lora_targets != "all",
                    "--projector_lr": args.projector_lr is not None,
@@ -525,7 +526,8 @@ def model_input_width(model) -> int:
     if isinstance(model, AudioPrefixLM):
         return model.config.feature_width * max(1, len(model.config.feature_layers))
     proj = getattr(model, "enc_to_dec_proj", None)
-    return proj.in_features if proj is not None else model.decoder.config.hidden_size
+    one_layer = proj.in_features if proj is not None else model.decoder.config.hidden_size
+    return one_layer * getattr(model, "n_feature_layers", 1)     # several layers side by side
 
 
 def check_feature_width(hdf5_path: str, expected: int) -> None:
@@ -546,12 +548,13 @@ def main() -> None:
     # initialised there, and the Trainer only seeds when it is created.
     set_seed(args.seed)
 
-    if args.arch == "prefix":
-        n_feature_layers = max(1, len(args.feature_layers))
+    n_feature_layers = max(1, len(args.feature_layers))
+    if args.arch == "prefix" or args.feature_layers:
         stored_width = feature_width(args.train_hdf5)
         if stored_width % n_feature_layers:
             raise SystemExit(f"{args.train_hdf5} is {stored_width} wide, which does not split into "
                              f"{n_feature_layers} layers (--feature_layers)")
+    if args.arch == "prefix":
         model, tokenizer = build_prefix_lm(
             llm_name=args.decoder_name,
             feature_width=stored_width // n_feature_layers,
@@ -571,7 +574,10 @@ def main() -> None:
             freeze_encoder=True,
             train_decoder=args.train_decoder,
             xattn_zero_init=args.xattn_zero_init,
+            feature_layers=args.feature_layers,
         )
+        if model.layer_embedding is not None:
+            print(f"[layers] cross-attention reads encoder layers {args.feature_layers} as one sequence")
 
     input_width = model_input_width(model)
     check_feature_width(args.train_hdf5, input_width)

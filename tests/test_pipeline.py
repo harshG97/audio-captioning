@@ -525,3 +525,177 @@ def test_min_new_tokens_holds_back_other_caption_ends(recap, data_files, num_bea
             assert kept == tok.decode(ids[:n]).strip().lower() and kept
     finally:
         handle.remove()
+
+
+# ---- several encoder layers, read by cross-attention as one sequence ----
+
+LAYERS = [4, 8, 12]
+
+
+def _layer_recap(model_dirs, decoder_dir=None, layers=LAYERS):
+    clap_dir, gpt2_dir = model_dirs
+    torch.manual_seed(0)
+    return build_recap(encoder_name=clap_dir, decoder_name=decoder_dir or gpt2_dir,
+                       cross_attention_reduce_factor=4, feature_layers=layers)
+
+
+def _layer_files(data_files, tmp_path, n_layers=len(LAYERS)):
+    """The same clips with n_layers layers side by side in the features."""
+    csv, h5, cache = data_files
+    wide = tmp_path / f"layers{n_layers}.hdf5"
+    rng = np.random.default_rng(1)
+    with h5py.File(h5, "r") as src, h5py.File(wide, "w") as dst:
+        for key in src:
+            extra = [rng.standard_normal((ENC_LEN, HIDDEN)).astype(np.float32) * (3 + i) for i in range(n_layers - 1)]
+            dst.create_dataset(key, data=np.concatenate([*extra, src[key][()]], axis=1))
+    return csv, str(wide), cache
+
+
+def test_a_plain_model_has_no_layer_parts(recap):
+    import train
+    model, _ = recap
+    assert model.layer_embedding is None and model.n_feature_layers == 1
+    assert not any("layer_embedding" in k for k in model.state_dict())
+    assert "feature_layers" not in model.config.to_dict()                  # its config is unchanged
+    assert train.model_input_width(model) == HIDDEN
+
+
+def test_layers_are_laid_end_to_end_with_their_tags(model_dirs):
+    import torch.nn.functional as F
+    model, _ = _layer_recap(model_dirs)
+    assert model.config.feature_layers == LAYERS
+    emb = model.layer_embedding
+    assert emb.shape == (3, HIDDEN) and emb.requires_grad and not emb.any()     # starts at zero
+    with torch.no_grad():
+        emb.copy_(torch.arange(3.0)[:, None].expand(3, HIDDEN) * 10)            # 0, 10, 20: tells layers apart
+    feats = torch.randn(2, ENC_LEN, 3 * HIDDEN) * torch.tensor([1.0, 5.0, 0.2]).repeat_interleave(HIDDEN)
+    seq = model.layer_sequence(feats)
+    assert seq.shape == (2, 3 * ENC_LEN, HIDDEN)
+    for i in range(3):                             # layer after layer, time order kept inside each
+        part = seq[:, i * ENC_LEN:(i + 1) * ENC_LEN]
+        expected = F.layer_norm(feats[..., i * HIDDEN:(i + 1) * HIDDEN], (HIDDEN,)) + 10 * i
+        assert torch.allclose(part, expected, atol=1e-5)
+    with pytest.raises(ValueError, match="expected 3 layers of 64"):
+        model.layer_sequence(torch.randn(2, ENC_LEN, 2 * HIDDEN))
+    # One listed layer is a plain model: nothing to tag or lay out.
+    one, _ = _layer_recap(model_dirs, layers=[8])
+    assert one.layer_embedding is None and one.config.feature_layers == [8]
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_cross_attention_reads_the_layer_sequence(model_dirs, wide_gpt2_dir, data_files, wide):
+    import train
+    decoder_dir = wide_gpt2_dir if wide else None
+    model, tok = _layer_recap(model_dirs, decoder_dir)
+    clap_dir, gpt2_dir = model_dirs
+    torch.manual_seed(0)
+    plain, _ = build_recap(encoder_name=clap_dir, decoder_name=decoder_dir or gpt2_dir,
+                           cross_attention_reduce_factor=4)
+    plain.load_state_dict({k: v for k, v in model.state_dict().items() if k != "layer_embedding"})
+    with torch.no_grad():
+        model.layer_embedding.normal_()
+    assert train.model_input_width(model) == 3 * HIDDEN and train.model_input_width(plain) == HIDDEN
+    assert (model.enc_to_dec_proj is not None) == wide
+    batch = _batch(data_files, tok)
+    feats = torch.randn(2, ENC_LEN, 3 * HIDDEN)
+    model.eval(); plain.eval()
+    with torch.no_grad():
+        batch["encoder_outputs"] = feats
+        got = _forward(model, batch).logits
+        # The same as a plain model given the laid-out sequence directly.
+        batch["encoder_outputs"] = model.layer_sequence(feats)
+        assert torch.allclose(got, _forward(plain, batch).logits, atol=1e-5)
+        # Every layer is read: changing any one of them changes the output.
+        for i in range(3):
+            other = feats.clone()
+            other[..., i * HIDDEN:(i + 1) * HIDDEN] = torch.randn(2, ENC_LEN, HIDDEN)
+            batch["encoder_outputs"] = other
+            assert not torch.allclose(_forward(model, batch).logits, got, atol=1e-4)
+        # A plain model refuses layered features only through its width check (train.py).
+        batch["encoder_outputs"] = feats[..., :2 * HIDDEN]
+        with pytest.raises(ValueError, match="expected 3 layers"):
+            _forward(model, batch)
+
+
+def test_layer_tags_train_with_cross_attention_and_survive_a_reload(model_dirs, wide_gpt2_dir, data_files, tmp_path):
+    model, tok = _layer_recap(model_dirs, wide_gpt2_dir)
+    batch = _batch(data_files, tok)
+    batch["encoder_outputs"] = torch.randn(2, ENC_LEN, 3 * HIDDEN)
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    model.train()
+    opt = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+    for _ in range(3):
+        opt.zero_grad()
+        loss = _forward(model, batch).loss
+        assert torch.isfinite(loss)
+        loss.backward()
+        opt.step()
+    changed = {n for n, p in model.named_parameters() if not torch.equal(p, before[n])}
+    assert {"layer_embedding", "enc_to_dec_proj.weight"} <= changed
+    assert all(any(k in n for k in XATTN_PARAM_KEYS) for n in changed), sorted(changed)[:5]   # GPT-2 stays frozen
+    model.eval()
+    with torch.no_grad():
+        ref = _forward(model, batch).logits
+    model.save_pretrained(tmp_path)
+    tok.save_pretrained(tmp_path)
+    assert json.loads((tmp_path / "config.json").read_text())["feature_layers"] == LAYERS
+    loaded, _ = load_recap_checkpoint(str(tmp_path))
+    loaded.eval()
+    assert torch.equal(loaded.layer_embedding, model.layer_embedding) and loaded.layer_embedding.any()
+    with torch.no_grad():
+        assert torch.allclose(_forward(loaded, batch).logits, ref, atol=1e-5)
+    for num_beams in (1, 3):                       # generation, with beams copying the features
+        caption, stop_reason = generate_caption(
+            model=loaded, tokenizer=tok, encoder_hidden=batch["encoder_outputs"][:1], decoder_start_id=tok.eos_token_id,
+            prompt_ids=tok(build_prompt(RETRIEVED["abc_0"]), add_special_tokens=False)["input_ids"],
+            eos_id=tok.eos_token_id, max_new_tokens=6, num_beams=num_beams, device=torch.device("cpu"),
+            length_penalty=0.0, return_stop_reason=True)
+        assert isinstance(caption, str) and stop_reason in ("eos", "max_new_tokens")
+
+
+def _xattn_argv(model_dirs, decoder_dir, files, out, *extra):
+    csv, h5, cache = files
+    return ["train.py", "--arch", "xattn", "--encoder_name", model_dirs[0], "--decoder_name", decoder_dir,
+            "--cross_attention_reduce_factor", "4",
+            "--train_csv", csv, "--train_hdf5", h5, "--train_retrieval_cache", cache,
+            "--val_csv", csv, "--val_hdf5", h5, "--val_retrieval_cache", cache,
+            "--output_dir", str(out), "--rag", "--retrieval_k", "2", "--retrieval_strategy", "topk",
+            "--num_train_epochs", "2", "--per_device_train_batch_size", "1", "--per_device_eval_batch_size", "2",
+            "--learning_rate", "1e-2", "--eval_save_strategy", "epoch", "--save_total_limit", "2",
+            "--num_workers", "0", "--logging_steps", "1", *extra]
+
+
+def test_train_py_with_layers_for_cross_attention(monkeypatch, model_dirs, wide_gpt2_dir, data_files, tmp_path, capsys):
+    import evaluate
+    import train
+    from safetensors.torch import load_file
+    from model.prefix_lm import load_captioner
+    files = _layer_files(data_files, tmp_path, n_layers=2)
+    out = tmp_path / "run"
+    monkeypatch.setattr(sys, "argv", _xattn_argv(model_dirs, wide_gpt2_dir, files, out, "--feature_layers", "4,12"))
+    train.main()
+    assert "[layers] cross-attention reads encoder layers [4, 12] as one sequence" in capsys.readouterr().out
+    assert json.loads((out / "config.json").read_text())["feature_layers"] == [4, 12]
+    saved = load_file(str(out / "model.safetensors"))
+    assert saved["layer_embedding"].shape == (2, HIDDEN) and saved["layer_embedding"].any()      # trained
+    model = load_captioner(str(out))
+    assert model.n_feature_layers == 2 and torch.equal(model.layer_embedding, saved["layer_embedding"])
+    # evaluate.py reads the same layered features.
+    monkeypatch.setattr(sys, "argv", ["evaluate.py", "--checkpoint", str(out), "--csv_path", files[0],
+                                      "--hdf5_path", files[1], "--retrieval_cache", files[2],
+                                      "--output_path", str(tmp_path / "p.json"), "--max_new_tokens", "4", "--device", "cpu"])
+    evaluate.main()
+    assert len(json.loads((tmp_path / "p.json").read_text())) == 2
+    # The features must hold the stated layers, and plain features do not fit a layered model.
+    for bad, data, message in ((["--feature_layers", "1,2,3"], files, "does not split"),
+                               (["--feature_layers", "4,12"], data_files, "64-wide features but the model reads 128-wide"),
+                               ([], files, "128-wide features but the model reads 64-wide")):
+        monkeypatch.setattr(sys, "argv", _xattn_argv(model_dirs, wide_gpt2_dir, data, tmp_path / "x", *bad))
+        with pytest.raises(SystemExit, match=message):
+            train.main()
+    # The prefix model's layer options do not apply here.
+    for bad in (["--layer_merge", "concat"], ["--layer_mix_lr", "1e-2"]):
+        monkeypatch.setattr(sys, "argv", _xattn_argv(model_dirs, wide_gpt2_dir, files, tmp_path / "x",
+                                                     "--feature_layers", "4,12", *bad))
+        with pytest.raises(SystemExit):
+            train.parse_args()

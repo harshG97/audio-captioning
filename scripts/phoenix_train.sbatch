@@ -80,6 +80,8 @@ ZERO_AUDIO=${ZERO_AUDIO:-0}
 # LAYERS=4,8,12 records them). The prefix model blends them into one vector
 # with learned weights (LAYER_MERGE=mix, the default) or keeps them side by
 # side so its projector reads each layer separately (LAYER_MERGE=concat).
+# GPT-2's cross-attention reads them as one longer sequence, each vector
+# tagged with its layer.
 FEATURE_LAYERS=$(sed -n 's/.*layers=\([0-9,]*\).*/\1/p' "$FEAT_DIR/encoder.txt" 2>/dev/null || true)
 LAYER_MERGE=${LAYER_MERGE:-mix}
 case $LAYER_MERGE in
@@ -92,9 +94,7 @@ PREFIX_SETTINGS="AUDIO_POOL=$AUDIO_POOL AUDIO_MERGE=$AUDIO_MERGE LORA_R=$LORA_R 
 PREFIX_DEFAULTS="AUDIO_POOL=4 AUDIO_MERGE=mean LORA_R=16 LORA_TARGETS=all LORA_DROPOUT=0.05 PROJ_LR= LORA_WARMUP=0"
 case $ARCH in
     xattn) [ "$PREFIX_SETTINGS" = "$PREFIX_DEFAULTS" ] \
-                || { echo "AUDIO_*, LORA_* and PROJ_LR only apply with ARCH=prefix" >&2; exit 1; }
-           [ -z "$FEATURE_LAYERS" ] \
-                || { echo "$FEAT_DIR holds several encoder layers ($FEATURE_LAYERS): only ARCH=prefix reads those" >&2; exit 1; } ;;
+                || { echo "AUDIO_*, LORA_* and PROJ_LR only apply with ARCH=prefix" >&2; exit 1; } ;;
     prefix) [ "$XATTN" = 7 ] && [ "$TRAIN_DECODER" = 0 ] \
                 || { echo "ARCH=prefix: XATTN and TRAIN_DECODER do not apply" >&2; exit 1; } ;;
     *) echo "ARCH must be xattn or prefix (got $ARCH)" >&2; exit 1 ;;
@@ -198,7 +198,10 @@ fi
 echo "K=$K cache=$cache_label epochs=$EPOCHS batch=$BATCH lr=$LR prompt_dropout=$PROMPT_DROPOUT patience=$PATIENCE seed=$SEED"
 echo "train csv: $DATA_DIR/train.csv  features: $FEAT_DIR ($FEATURES)  caches: $CACHE_DIR"
 if [ "$LABELS" != 0 ]; then echo "sound labels in the prompt: up to $LABELS, from $LABELS_DIR"; fi
-if [[ $FEATURE_LAYERS == *,* ]]; then echo "encoder layers $FEATURE_LAYERS: $LAYER_MERGE"; fi
+if [[ $FEATURE_LAYERS == *,* ]]; then
+    if [ "$ARCH" = prefix ]; then echo "encoder layers $FEATURE_LAYERS: $LAYER_MERGE"
+    else echo "encoder layers $FEATURE_LAYERS: one sequence for cross-attention"; fi
+fi
 if [ "$ZERO_AUDIO" != 0 ]; then echo "CONTROL RUN: audio features replaced by zeros"; fi
 python -c "import torch, transformers; print('torch', torch.__version__, '| transformers', transformers.__version__, '| cuda', torch.cuda.is_available())"
 if [ "${ALLOW_CPU:-0}" != 1 ]; then
@@ -267,6 +270,7 @@ if [ "$ARCH" = prefix ]; then
     [ "$LAYER_MERGE" != mix ] && ARCH_ARGS+=(--layer_merge "$LAYER_MERGE")
 else
     ARCH_ARGS=(--arch xattn --attention_size "$XATTN")
+    [ -n "$FEATURE_LAYERS" ] && ARCH_ARGS+=(--feature_layers "$FEATURE_LAYERS")
 fi
 # Sound labels: every split that is trained or evaluated on needs its file.
 labels_file() { echo "$LABELS_DIR/labels_$1.json"; }
