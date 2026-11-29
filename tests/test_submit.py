@@ -23,7 +23,8 @@ CLEARED = ["FEAT_DIR", "CACHE_DIR", "ENCODER_NAME", "DECODER_NAME", "RUN_NAME",
            "TRAIN_DIR", "EMB_DIR", "DATASTORE_DIR", "CAP", "DROP_PCT", "ARCH", "LR",
            "AUDIO_POOL", "AUDIO_MERGE", "LORA_R", "LORA_TARGETS", "LORA_DROPOUT", "PROJ_LR", "LORA_WARMUP",
            "LABELS", "LABELS_DIR", "ZERO_AUDIO", "LAYERS", "LAYER_MERGE",
-           "RUN", "RUN_DIR", "LENGTH_PENALTIES", "SKIP_SPICE"]
+           "RUN", "RUN_DIR", "LENGTH_PENALTIES", "SKIP_SPICE",
+           "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV", "LABELS_DIR", "CACHE_DIR"]
 
 
 def submit(job, tmp_path, **env_vars):
@@ -309,15 +310,18 @@ def test_decode_job_takes_a_finished_run(tmp_path):
     got = settings(result)
     assert "scripts/phoenix_decode.sbatch" in result.stdout
     assert got["RUN_DIR"] == str(run) and got["LENGTH_PENALTIES"] == "0 0.5 1" and got["SKIP_SPICE"] == "1"
-    # The run's own settings decide the features and caches: no default is forced on it.
-    assert got["FEAT_DIR"] == "" and got["CACHE_DIR"] == ""
+    # The run's own settings decide the features and caches: nothing is passed as an override.
+    assert not any(k.startswith("DECODE_") for k in got)
     assert got["EVAL_SETS"] == "val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test"
     # A path works too, and folders or penalties given now are passed on.
     elsewhere = _finished_run(tmp_path / "elsewhere" / "run")
-    got = settings(submit("decode", tmp_path, RUN=str(elsewhere) + "/", FEAT_DIR=tmp_path / "f",
+    got = settings(submit("decode", tmp_path, RUN=str(elsewhere) + "/", DECODE_FEAT_DIR=tmp_path / "f",
                           LENGTH_PENALTIES="0 1.5"))
-    assert got["RUN_DIR"] == str(elsewhere) and got["FEAT_DIR"] == str(tmp_path / "f")
+    assert got["RUN_DIR"] == str(elsewhere) and got["DECODE_FEAT_DIR"] == str(tmp_path / "f")
     assert got["LENGTH_PENALTIES"] == "0 1.5"
+    # FEAT_DIR is what training jobs take; here it is not an override.
+    got = settings(submit("decode", tmp_path, RUN="c_paper_k0_lab5_s42", FEAT_DIR=tmp_path / "f"))
+    assert not any(k.startswith("DECODE_") for k in got)
 
 
 def test_decode_job_checks_its_inputs(tmp_path):
@@ -332,3 +336,76 @@ def test_decode_job_checks_its_inputs(tmp_path):
     for bad in ("0 long", "-1", "0,1"):
         result = submit("decode", tmp_path, RUN="r", LENGTH_PENALTIES=bad)
         assert result.returncode != 0 and "LENGTH_PENALTIES must be" in result.stderr, bad
+
+
+# ---- the decode job reads the run's own inputs ----
+
+DECODE = REPO_ROOT / "scripts" / "phoenix_decode.sbatch"
+
+
+def _decode_run(tmp_path, feat="features_beats", labels=True, k=0):
+    """A finished run whose settings.txt records its folders, and those folders."""
+    scratch = tmp_path / "recap"
+    feats, caches = scratch / feat, scratch / "features_unfused"
+    for folder in (feats, caches, scratch / "features"):
+        folder.mkdir(parents=True, exist_ok=True)
+        for split in ("val", "test"):
+            for name in (f"audiocaps_{split}.hdf5", f"empty_{split}.json", f"retrieved_top4_{split}.json",
+                         f"labels_{split}.json"):
+                (folder / name).write_text("x")
+    run = _finished_run(scratch / "runs" / "r")
+    lines = [f"K={k}", "CACHE_K=4", "CACHE_VARIANT=", "DATA_DIR=data/paper_split", f"FEAT_DIR={feats}",
+             f"CACHE_DIR={caches}", "EPOCHS=100", "ARCH=prefix", "AUDIO_POOL=4 AUDIO_MERGE=mean PROJ_LR=1e-3"]
+    if labels:
+        lines.append(f"LABELS=5 LABELS_DIR={feats}")
+    (run / "settings.txt").write_text("\n".join(lines) + "\n")
+    return scratch, run, feats, caches
+
+
+def _decode(scratch, run, **env_vars):
+    env = {k: v for k, v in os.environ.items() if k not in CLEARED}
+    env.update(RUN_DIR=str(run), SCRATCH_RECAP=str(scratch), DRY_RUN="1", SKIP_CONDA="1")
+    env.update({k: str(v) for k, v in env_vars.items()})
+    return subprocess.run(["bash", str(DECODE)], env=env, capture_output=True, text=True, cwd=REPO_ROOT)
+
+
+def test_decode_uses_the_folders_the_run_recorded(tmp_path):
+    scratch, run, feats, caches = _decode_run(tmp_path)
+    result = _decode(scratch, run)
+    assert result.returncode == 0, result.stderr
+    assert f"K=0 features: {feats}  caches: {caches}  labels: 5 from {feats}" in result.stdout
+    assert "length penalties: 0 0.5 1" in result.stdout
+    # FEAT_DIR, CACHE_DIR and LABELS_DIR left in the shell by a training job change nothing.
+    other = scratch / "features"
+    leaked = _decode(scratch, run, FEAT_DIR=other, CACHE_DIR=other, LABELS_DIR=other)
+    assert leaked.returncode == 0 and leaked.stdout == result.stdout
+    # The DECODE_* names are how another folder is given on purpose.
+    chosen = _decode(scratch, run, DECODE_FEAT_DIR=other)
+    assert f"K=0 features: {other}  caches: {caches}  labels: 5 from {feats}" in chosen.stdout
+
+
+def test_decode_always_starts_with_penalty_zero(tmp_path):
+    scratch, run, *_ = _decode_run(tmp_path, labels=False)
+    for given, used in (("1", "0 1"), ("0.5 0 1.5", "0 0.5 1.5"), ("0.0 2", "0 2"), ("0", "0")):
+        result = _decode(scratch, run, LENGTH_PENALTIES=given)
+        assert f"length penalties: {used}\n" in result.stdout, (given, result.stdout, result.stderr)
+    assert "labels: none" in result.stdout
+    assert _decode(scratch, run, LENGTH_PENALTIES="0 x").returncode != 0
+
+
+def test_decode_finds_a_copied_runs_folders_or_stops(tmp_path):
+    scratch, run, feats, caches = _decode_run(tmp_path, k=3)
+    text = (run / "settings.txt").read_text().replace(str(scratch), "/home/ubuntu/scratch/recap")
+    (run / "settings.txt").write_text(text)                    # as recorded on another machine
+    result = _decode(scratch, run)
+    assert result.returncode == 0, result.stderr
+    assert f"K=3 features: {feats}  caches: {caches}" in result.stdout
+    assert result.stderr.count("is not on this machine; using") == 3
+    (run / "settings.txt").write_text(text.replace("features_unfused", "features_gone"))
+    result = _decode(scratch, run)
+    assert result.returncode != 0 and "set DECODE_CACHE_DIR" in result.stderr
+    # A file the run needs that is not there stops the job before any decoding.
+    (run / "settings.txt").write_text(text)
+    (caches / "retrieved_top4_test.json").unlink()
+    result = _decode(scratch, run)
+    assert result.returncode != 0 and "missing" in result.stderr
