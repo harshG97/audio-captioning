@@ -1,0 +1,167 @@
+#!/bin/bash
+# Style-prior swap: change a trained captioner's phrasing at decoding time
+# with a small language model trained on captions only. See README.md here.
+#
+# Submit through style_prior/submit.sh (from the repo root):
+#   RUN=c_paper_k0_beats-medium_s42 style_prior/submit.sh lms       once
+#   RUN=c_paper_k0_beats-medium_s42 style_prior/submit.sh decode    per run
+#
+# STAGE=lms     builds the caption sets from the run's training captions,
+#               trains one language model per set (LMS, default "short long
+#               all") and prints how well each fits the val and test
+#               references. The run gives the tokenizer and the train CSV;
+#               its weights are not used. Everything goes to STYLE_DIR
+#               (default $SCRATCH_RECAP/style_prior). Sets and language
+#               models that are already there are kept.
+# STAGE=decode  decodes the run (plain, the two controls, then every target x
+#               prior x a x b) and prints the table. Results go to
+#               <run>/style_prior/ only. Settings already scored are
+#               skipped, so a resubmitted job continues where it stopped.
+#
+# As in the decode job, FEAT_DIR, CACHE_DIR and LABELS_DIR in the environment
+# are NOT read: the run's own settings.txt says which inputs it was trained
+# and evaluated with. DECODE_FEAT_DIR, DECODE_CACHE_DIR, DECODE_LABELS_DIR and
+# DECODE_TRAIN_CSV override that on purpose.
+
+#SBATCH --job-name=recap-style-prior
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=04:00:00
+#SBATCH --output=logs/%x-%j.out
+
+set -euo pipefail
+
+ANACONDA_MODULE=${ANACONDA_MODULE:-anaconda3}
+CONDA_ENV=${CONDA_ENV:-audio}
+PROJ=${PROJ:-/storage/project/r-amadabhushi9-ext_em/hgupta312}
+SCRATCH_RECAP=${SCRATCH_RECAP:-$HOME/scratch/recap}
+STYLE_DIR=${STYLE_DIR:-$SCRATCH_RECAP/style_prior}
+STAGE=${STAGE:?set STAGE to lms or decode (style_prior/submit.sh sets it)}
+RUN_DIR=${RUN_DIR:?set RUN_DIR to a finished run folder (style_prior/submit.sh sets it from RUN)}
+RUN_DIR=${RUN_DIR%/}
+# Space-separated name:csv:split triples, as in the training job.
+EVAL_SETS=${EVAL_SETS:-val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test}
+LMS=${LMS:-short long all}             # lms: the sets to train a language model on
+BASE_LM=${BASE_LM:-gpt2}               # lms: the pretrained model each one starts from
+LM_EPOCHS=${LM_EPOCHS:-3}
+TARGETS=${TARGETS:-short long}         # decode: the styles to steer towards
+PRIORS=${PRIORS:-none zero lm}         # decode: what is subtracted
+PRIOR_LM=${PRIOR_LM:-all}              # decode: the language model the 'lm' prior uses
+A=${A:-0.3}                            # decode: weights of the prior
+B=${B:-0.3 0.6}                        # decode: weights of the target language model
+ALPHA=${ALPHA:-0.1}
+EOS_BIAS=${EOS_BIAS--2 -1 1 2}         # decode: the length control (EOS_BIAS= for none)
+export HF_HOME=${HF_HOME:-$PROJ/.cache/huggingface}
+export SCRATCH_RECAP
+cd "${SLURM_SUBMIT_DIR:-$(pwd)}"      # the repo: the CSV paths are relative to it
+
+case $STAGE in lms|decode) ;; *) echo "STAGE must be lms or decode (got $STAGE)" >&2; exit 1 ;; esac
+for f in model.safetensors config.json settings.txt; do
+    [ -f "$RUN_DIR/$f" ] || { echo "$RUN_DIR has no $f: not a finished run" >&2; exit 1; }
+done
+SETS=$STYLE_DIR/sets
+LM_ROOT=$STYLE_DIR/lms
+echo "stage: $STAGE"
+echo "run: $RUN_DIR"
+echo "style sets and language models: $STYLE_DIR"
+if [ "$STAGE" = lms ]; then
+    echo "language models: $LMS (from $BASE_LM, $LM_EPOCHS epochs)"
+else
+    echo "targets: $TARGETS  priors: $PRIORS  a: $A  b: $B  alpha: $ALPHA  eos bias: ${EOS_BIAS:-none}"
+    for name in $TARGETS $([[ " $PRIORS " == *" lm "* ]] && echo "$PRIOR_LM"); do
+        [ -f "$LM_ROOT/$name/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || {
+            echo "no language model $LM_ROOT/$name: run the lms stage first (style_prior/submit.sh lms)" >&2; exit 1; }
+    done
+fi
+if [ "${DRY_RUN:-0}" = 1 ]; then exit 0; fi
+
+# ---------- environment ----------
+if [ "${SKIP_CONDA:-0}" != 1 ]; then
+    module load "$ANACONDA_MODULE"
+    eval "$(conda shell.bash hook)"
+    conda activate "$CONDA_ENV"
+fi
+# Each Slurm job gets its own Triton kernel cache (see scripts/phoenix_train.sbatch).
+if [ -n "${SLURM_JOB_ID:-}" ] && [ -z "${TRITON_CACHE_DIR:-}" ]; then
+    export TRITON_CACHE_DIR=${TMPDIR:-/tmp}/triton-cache-$SLURM_JOB_ID
+    mkdir -p "$TRITON_CACHE_DIR"
+fi
+
+echo "host: $(hostname)  job: ${SLURM_JOB_ID:-local}  start: $(date)"
+echo "code: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+python -c "import torch, transformers; print('torch', torch.__version__, '| transformers', transformers.__version__, '| cuda', torch.cuda.is_available())"
+if [ "${ALLOW_CPU:-0}" != 1 ]; then
+    python -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 'CUDA not available: compare the nvidia-smi CUDA version with the torch build')"
+fi
+
+OVERRIDES=()
+[ -z "${DECODE_FEAT_DIR:-}" ] || OVERRIDES+=(--feat_dir "$DECODE_FEAT_DIR")
+[ -z "${DECODE_CACHE_DIR:-}" ] || OVERRIDES+=(--cache_dir "$DECODE_CACHE_DIR")
+[ -z "${DECODE_LABELS_DIR:-}" ] || OVERRIDES+=(--labels_dir "$DECODE_LABELS_DIR")
+[ -z "${DECODE_TRAIN_CSV:-}" ] || OVERRIDES+=(--train_csv "$DECODE_TRAIN_CSV")
+
+if [ "$STAGE" = lms ]; then
+    TRAIN_ARGS=()
+    [ -z "${DECODE_TRAIN_CSV:-}" ] || TRAIN_ARGS=(--train_csv "$DECODE_TRAIN_CSV")
+    TRAIN_CSV=$(python -m style_prior.run_settings --run "$RUN_DIR" "${TRAIN_ARGS[@]}")
+    holdout=(); csv_args=()
+    for spec in $EVAL_SETS; do
+        IFS=: read -r name csv split <<< "$spec"
+        [ -f "$csv" ] || { echo "missing $csv" >&2; exit 1; }
+        holdout+=("$csv"); csv_args+=("$name:$csv")
+    done
+
+    # The sets belong to one training CSV. Stop rather than train language
+    # models on sets made from another one.
+    if [ -f "$SETS/sets.json" ]; then
+        made_from=$(python -c "import json, sys; print(json.load(open(sys.argv[1]))['train_csv'])" "$SETS/sets.json")
+        if [ "$made_from" != "$TRAIN_CSV" ]; then
+            echo "$SETS was built from $made_from, but this run was trained on $TRAIN_CSV." >&2
+            echo "Set STYLE_DIR to another folder for this run's sets and language models." >&2
+            exit 1
+        fi
+        echo "=== caption sets: kept ($SETS)"
+    else
+        echo "=== caption sets from $TRAIN_CSV  $(date +%T)"
+        python -m style_prior.build_style_sets --train_csv "$TRAIN_CSV" --holdout_csv "${holdout[@]}" --out_dir "$SETS"
+    fi
+
+    lm_dirs=()
+    for name in $LMS; do
+        [ -f "$SETS/$name.json" ] || { echo "no caption set $SETS/$name.json (sets: $(cd "$SETS" && ls *.json | grep -v '^sets.json$' | sed 's/.json$//' | tr '\n' ' '))" >&2; exit 1; }
+        lm_dirs+=("$LM_ROOT/$name")
+        # style_lm.json is written last, so a model cut off halfway is trained again.
+        if [ -f "$LM_ROOT/$name/style_lm.json" ]; then
+            echo "=== language model $name: kept ($LM_ROOT/$name)"
+            continue
+        fi
+        echo "=== language model $name  $(date +%T)"
+        python -m style_prior.train_style_lm --captions "$SETS/$name.json" --captioner "$RUN_DIR" \
+            --base_model "$BASE_LM" --epochs "$LM_EPOCHS" --output_dir "$LM_ROOT/$name"
+    done
+
+    echo "=== how well each language model fits the reference captions  $(date +%T)"
+    python -m style_prior.perplexity --lm "${lm_dirs[@]}" --csv "${csv_args[@]}" \
+        --output "$STYLE_DIR/perplexity.json" | tee "$STYLE_DIR/perplexity.txt"
+    echo "=== all done  $(date)"
+    exit 0
+fi
+
+# ---------- decode ----------
+target_dirs=()
+for name in $TARGETS; do target_dirs+=("$LM_ROOT/$name"); done
+PRIOR_ARGS=()
+[[ " $PRIORS " == *" lm "* ]] && PRIOR_ARGS=(--prior_lm "$LM_ROOT/$PRIOR_LM")
+BIAS_ARGS=()
+[ -z "$EOS_BIAS" ] || BIAS_ARGS=(--eos_bias $EOS_BIAS)
+SPICE_ARGS=()
+[ "${SKIP_SPICE:-1}" = 1 ] || SPICE_ARGS=(--spice)
+# shellcheck disable=SC2086
+python -m style_prior.decode --run "$RUN_DIR" --sets $EVAL_SETS --scratch "$SCRATCH_RECAP" \
+    --target_lm "${target_dirs[@]}" --prior $PRIORS "${PRIOR_ARGS[@]}" --a $A --b $B --alpha "$ALPHA" \
+    "${BIAS_ARGS[@]}" "${SPICE_ARGS[@]}" "${OVERRIDES[@]}"
+echo "=== summary  $(date +%T)"
+python -m style_prior.summarize "$RUN_DIR"
+echo "=== all done  $(date)"
