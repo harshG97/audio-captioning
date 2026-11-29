@@ -64,6 +64,21 @@ def test_nothing_else_goes_into_the_folder(space):
     assert all(f.endswith(".py") for f in files if f not in WRITTEN and f not in build_space.DATA_FILES)
 
 
+def test_licence_texts_of_the_code_taken_from_others_go_along(space):
+    """Every licence file the copied files point to is in the folder, next to them."""
+    import re
+    pointed = set()
+    for f in files_of(space):
+        if f.endswith(".py") and f not in WRITTEN:
+            for name in re.findall(r"see (LICENSE[.\w]*)", (space / f).read_text()):
+                pointed.add((f.rsplit("/", 1)[0], name.rstrip(".")))
+    assert ("model/beats", "LICENSE.torchaudio") in pointed
+    for folder, name in pointed:
+        candidates = [name] if name != "LICENSE" else ["LICENSE", "LICENSE.beats"]
+        assert any((space / folder / c).is_file() for c in candidates), (folder, name)
+    assert "MIT License" in (space / "model/beats/LICENSE.beats").read_text()
+
+
 def test_closure_follows_imports_inside_functions_and_packages(tmp_path):
     (tmp_path / "pkg" / "sub").mkdir(parents=True)
     (tmp_path / "pkg" / "__init__.py").write_text("")
@@ -111,7 +126,7 @@ def test_readme_holds_the_spaces_settings(space):
     text = (space / "README.md").read_text()
     assert text.startswith("---\n")
     head = dict(line.split(": ", 1) for line in text.split("---\n")[1].splitlines())
-    assert head["sdk"] == "gradio" and head["app_file"] == "app.py"
+    assert head["sdk"] == "gradio" and head["app_file"] == "app.py" and head["license"] == "apache-2.0"
     assert head["sdk_version"] == f'"{build_space.SPACE_GRADIO}"' and head["python_version"] == '"3.12"'
     assert len(head["short_description"]) <= 60 and "preload_from_hub" not in text
     assert "—" not in text

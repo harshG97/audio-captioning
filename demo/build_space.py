@@ -4,7 +4,8 @@
 
 The Space gets only what the page runs: demo/app.py and every project file
 it imports, directly or through others (found by reading the import
-statements), the list of AudioSet class names, and four files written here:
+statements), the list of AudioSet class names, the licence texts of the code
+taken from BEATs and torchaudio, and four files written here:
 
     app.py             starts the page; names the model repo that holds the assets
     README.md          the Space's settings (Gradio and Python version) and a short text
@@ -33,9 +34,11 @@ from demo.settings import ASSETS_REPO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENTRY = "demo/app.py"
-# Files the copied code reads that no import statement shows: the names of the
-# AudioSet classes (data/extract_beats_features.py, label_names).
-DATA_FILES = ("data/audioset_labels.csv",)
+# Files that go along with the copied code but that no import statement shows:
+# the names of the AudioSet classes (read by data/extract_beats_features.py,
+# label_names), and the licence texts that the code taken from BEATs and
+# torchaudio in model/beats/ points to.
+DATA_FILES = ("data/audioset_labels.csv", "model/beats/LICENSE.beats", "model/beats/LICENSE.torchaudio")
 
 # What the Space runs on. ZeroGPU supports a fixed list of PyTorch and Python
 # versions (https://huggingface.co/docs/hub/spaces-zerogpu, read 2026-11-29):
@@ -89,6 +92,7 @@ sdk_version: "{gradio}"
 python_version: "{python}"
 app_file: app.py
 pinned: false
+license: apache-2.0
 short_description: Two audio captioning models, side by side
 {preload}---
 

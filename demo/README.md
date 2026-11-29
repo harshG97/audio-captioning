@@ -109,7 +109,9 @@ Gradio Space on ZeroGPU with the code. Their names are in `settings.py`.
    huggingface-cli upload harshg97/audio-captioning-weights ~/scratch/recap/demo_assets . --repo-type model --private
    ```
 
-2. Create the Space on the website: SDK Gradio, hardware ZeroGPU. In its
+2. Create the Space on the website: SDK Gradio, hardware ZeroGPU. It has to
+   exist before the upload: a Space the upload command creates gets basic CPU
+   hardware, which a free account may not use for a Gradio Space. In its
    settings add a secret `HF_TOKEN` holding a token that may read the model
    repo.
 
@@ -121,8 +123,9 @@ Gradio Space on ZeroGPU with the code. Their names are in `settings.py`.
    ```
 
 `build_space.py` copies `demo/app.py` and every project file it imports
-(found from the import statements; 27 files) and writes the Space's `app.py`,
-`README.md` (Gradio and Python version), `requirements.txt` and
+(found from the import statements), the AudioSet class names, and the licence
+texts of the code taken from BEATs and torchaudio. It writes the Space's
+`app.py`, `README.md` (Gradio and Python version), `requirements.txt` and
 `packages.txt`. No weights, audio, tests or training code go into the folder.
 With `--assets` it checks the folder first and lists the Qwen base model to be
 downloaded when the Space is built, not each time it wakes.
