@@ -86,6 +86,27 @@ def at_same_length(control: list[tuple[float, float]], words: float) -> Optional
     return None
 
 
+def settings(run: Path, out: Path) -> list[tuple[str, str, Path, str]]:
+    """Every setting the results folder holds, in table order, as
+    (kind, label, folder, stem). A setting's files are
+    <folder>/preds_<set>[_<stem>].json and metrics_<set>[_<stem>].json."""
+    found = [("base", "plain decoding", out / "base", "")]
+    for stem in stems(out / "length", rf"eos{NUMBER}"):
+        found.append(("length", f"length control, eos {float(stem[3:]):+g}", out / "length", stem))
+    for stem in stems(out / "mask", rf"alpha{NUMBER}"):
+        found.append(("mask", f"allowed tokens only, alpha={stem[5:]}", out / "mask", stem))
+    for lm_dir in sorted(d for d in out.iterdir() if d.is_dir() and d.name not in ("base", "length", "mask")):
+        for prior_dir in sorted((d for d in lm_dir.iterdir() if d.is_dir()),
+                                key=lambda d: (PRIOR_ORDER.index(d.name) if d.name in PRIOR_ORDER else 9, d.name)):
+            for stem in stems(prior_dir, rf"a{NUMBER}_b{NUMBER}"):
+                a, b = re.findall(NUMBER, stem)
+                found.append(("fusion", f"{lm_dir.name} LM, prior {prior_dir.name}, a={a} b={b}", prior_dir, stem))
+    if (run / "decode").is_dir():
+        for stem in stems(run / "decode", rf"lp{NUMBER}"):
+            found.append(("penalty", f"length penalty {stem[2:]} (decode job)", run / "decode", stem))
+    return found
+
+
 def table(run_dir: str, output_dir: Optional[str] = None) -> str:
     run = Path(run_dir.rstrip("/"))
     out = Path(output_dir) if output_dir else run / "style_prior"
@@ -94,25 +115,10 @@ def table(run_dir: str, output_dir: Optional[str] = None) -> str:
     sets = set_names(out)
 
     rows: list[tuple[str, str, dict]] = []      # (kind, label, {set: result})
-    def add(kind: str, label: str, folder: Path, stem: str) -> None:
+    for kind, label, folder, stem in settings(run, out):
         results = {name: result(folder, name, stem) for name in sets}
         if any(results.values()):
             rows.append((kind, label, results))
-
-    add("base", "plain decoding", out / "base", "")
-    for stem in stems(out / "length", rf"eos{NUMBER}"):
-        add("length", f"length control, eos {float(stem[3:]):+g}", out / "length", stem)
-    for stem in stems(out / "mask", rf"alpha{NUMBER}"):
-        add("mask", f"allowed tokens only, alpha={stem[5:]}", out / "mask", stem)
-    for lm_dir in sorted(d for d in out.iterdir() if d.is_dir() and d.name not in ("base", "length", "mask")):
-        for prior_dir in sorted((d for d in lm_dir.iterdir() if d.is_dir()),
-                                key=lambda d: (PRIOR_ORDER.index(d.name) if d.name in PRIOR_ORDER else 9, d.name)):
-            for stem in stems(prior_dir, rf"a{NUMBER}_b{NUMBER}"):
-                a, b = re.findall(NUMBER, stem)
-                add("fusion", f"{lm_dir.name} LM, prior {prior_dir.name}, a={a} b={b}", prior_dir, stem)
-    penalties = stems(run / "decode", rf"lp{NUMBER}") if (run / "decode").is_dir() else []
-    for stem in penalties:
-        add("penalty", f"length penalty {stem[2:]} (decode job)", run / "decode", stem)
 
     base = next((r for kind, _, r in rows if kind == "base"), {})
     control = {name: [(r[name]["words"], r[name]["cider"]) for kind, _, r in rows

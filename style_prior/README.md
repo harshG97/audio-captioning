@@ -98,6 +98,29 @@ longer than anything the control produced.
 Read a fusion row against the "allowed tokens only" row as well: what that row
 already gains or loses is not the language model's doing.
 
+## By reference style
+
+An evaluation set is a mixture: some clips have long references, some short
+ones. A style LM that helps the clips of its own style and hurts the others
+can come out flat on the whole set. To see that, score the captions already
+decoded clip by clip (no GPU, about a minute per run, needs Java):
+
+```bash
+python -m style_prior.by_style <run 1> <run 2>
+```
+
+It prints one table per evaluation set and group of clips, and writes them to
+`<run>/style_prior/by_style.txt` and `by_style.json`. The groups: clips where
+more than half of the references are long, clips where more than half are
+short (the rules the style LMs were trained with), and the rest. `change` and
+`vs length` mean what they mean in the summary table, measured on the group's
+clips, and over all clips they are the summary table's numbers. Each comes
+with a 95% interval from a paired bootstrap over clips. An interval that
+excludes zero says the difference does not come from which clips happen to be
+in the set; it says nothing about another training seed. A `*` in place of an
+interval means the captions are too close to the end of the length control's
+range for one.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -154,5 +177,6 @@ already gains or loses is not the language model's doing.
 | `run_settings.py` | a run's inputs from its `settings.txt` |
 | `decode.py` | decode a run over the grid, verify, score |
 | `summarize.py` | the table |
+| `by_style.py` | the same results by the style of each clip's references, with intervals |
 | `phoenix_style_prior.sbatch`, `submit.sh` | the Slurm job and its wrapper |
 | `tests/` | `python -m pytest style_prior/tests -q` |
