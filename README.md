@@ -365,6 +365,32 @@ DECODER_NAME=gpt2-medium FEAT_DIR=$L TAG=beats-medium-l4-8-12 scripts/submit.sh 
 Sound labels need the last layer alone, so build them in the single-layer
 folder and point `LABELS_DIR` at it when combining the two.
 
+**Decoding (`decode`).** The training job decodes as the RECAP reference
+code does: 3 beams and length penalty 0, which scores a caption by its total
+log-probability, so every extra word costs and captions come out short
+(about 6 words, against 10 in the test references). `decode` re-decodes a
+finished run with other length penalties and scores each, without
+retraining:
+
+```bash
+RUN=c_paper_k0_lab5_beats-medium_s42 scripts/submit.sh decode
+LENGTH_PENALTIES="0 1" RUN=<run folder name or path> scripts/submit.sh decode
+```
+
+It reads the run's `settings.txt` for the features, caches and sound labels
+the run used, and writes `preds_<set>_lp<value>.json`,
+`metrics_<set>_lp<value>.json` and `summary.txt` to `<run>/decode/` (values
+already scored are skipped). The default penalties are 0, 0.5 and 1; 1 is
+the per-token score most beam-search code defaults to. With 0 in the list,
+the summary also says whether those captions equal the run's own, which
+they must: if not, the folders are not the ones the run was made with. A
+run copied from another machine recorded that machine's paths; the folders
+of the same name under `SCRATCH_RECAP` are then used and reported, or give
+`FEAT_DIR` / `CACHE_DIR` / `LABELS_DIR`. SPICE is skipped unless
+`SKIP_SPICE=0`. Choosing a penalty by its test score is tuning on the test
+set: fix one for all models, or choose on val (whose references are
+shorter, 8 words against 10, so it favours shorter captions).
+
 **More training data.** The paper split trains on 42,797 of AudioCaps 2.0's
 91,254 train clips. `scripts/submit.sh expand-data` (after `preprocess`)
 adds the other 48,457, filtered by `data/build_expanded_split.py`:

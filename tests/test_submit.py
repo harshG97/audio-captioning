@@ -22,7 +22,8 @@ CLEARED = ["FEAT_DIR", "CACHE_DIR", "ENCODER_NAME", "DECODER_NAME", "RUN_NAME",
            "BEATS_CKPT", "POOL", "DATA_DIR", "MATCH_FEAT_DIR",
            "TRAIN_DIR", "EMB_DIR", "DATASTORE_DIR", "CAP", "DROP_PCT", "ARCH", "LR",
            "AUDIO_POOL", "AUDIO_MERGE", "LORA_R", "LORA_TARGETS", "LORA_DROPOUT", "PROJ_LR", "LORA_WARMUP",
-           "LABELS", "LABELS_DIR", "ZERO_AUDIO", "LAYERS", "LAYER_MERGE"]
+           "LABELS", "LABELS_DIR", "ZERO_AUDIO", "LAYERS", "LAYER_MERGE",
+           "RUN", "RUN_DIR", "LENGTH_PENALTIES", "SKIP_SPICE"]
 
 
 def submit(job, tmp_path, **env_vars):
@@ -292,3 +293,42 @@ def test_layer_merge_shows_in_the_run_name_and_is_checked(tmp_path):
         assert result.returncode != 0 and "holds one encoder layer" in result.stderr
     assert submit("run-c", tmp_path, ARCH="prefix", LAYER_MERGE="concat", FEAT_DIR=three, TAG="x").returncode == 0
     assert submit("run-c", tmp_path, ARCH="prefix", FEAT_DIR=one, TAG="x").returncode == 0       # blending: no check
+
+
+def _finished_run(folder):
+    folder.mkdir(parents=True)
+    for name in ("model.safetensors", "config.json", "settings.txt"):
+        (folder / name).write_text("x")
+    return folder
+
+
+def test_decode_job_takes_a_finished_run(tmp_path):
+    runs = tmp_path / "recap" / "runs"
+    run = _finished_run(runs / "c_paper_k0_lab5_s42")
+    result = submit("decode", tmp_path, RUN="c_paper_k0_lab5_s42")
+    got = settings(result)
+    assert "scripts/phoenix_decode.sbatch" in result.stdout
+    assert got["RUN_DIR"] == str(run) and got["LENGTH_PENALTIES"] == "0 0.5 1" and got["SKIP_SPICE"] == "1"
+    # The run's own settings decide the features and caches: no default is forced on it.
+    assert got["FEAT_DIR"] == "" and got["CACHE_DIR"] == ""
+    assert got["EVAL_SETS"] == "val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test"
+    # A path works too, and folders or penalties given now are passed on.
+    elsewhere = _finished_run(tmp_path / "elsewhere" / "run")
+    got = settings(submit("decode", tmp_path, RUN=str(elsewhere) + "/", FEAT_DIR=tmp_path / "f",
+                          LENGTH_PENALTIES="0 1.5"))
+    assert got["RUN_DIR"] == str(elsewhere) and got["FEAT_DIR"] == str(tmp_path / "f")
+    assert got["LENGTH_PENALTIES"] == "0 1.5"
+
+
+def test_decode_job_checks_its_inputs(tmp_path):
+    run = _finished_run(tmp_path / "recap" / "runs" / "r")
+    assert "set RUN" in submit("decode", tmp_path).stderr
+    result = submit("decode", tmp_path, RUN="no_such_run")
+    assert result.returncode != 0 and "not a finished run" in result.stderr
+    (run / "model.safetensors").unlink()                       # a run still training
+    result = submit("decode", tmp_path, RUN="r")
+    assert result.returncode != 0 and "has no model.safetensors" in result.stderr
+    (run / "model.safetensors").write_text("x")
+    for bad in ("0 long", "-1", "0,1"):
+        result = submit("decode", tmp_path, RUN="r", LENGTH_PENALTIES=bad)
+        assert result.returncode != 0 and "LENGTH_PENALTIES must be" in result.stderr, bad

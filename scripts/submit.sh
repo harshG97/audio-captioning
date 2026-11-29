@@ -101,6 +101,9 @@ jobs:
   run-a         paper-faithful: paper split, k=4, up to 100 epochs, early stopping
   run-b         same settings on the full 91k train set, tested on both test sets
   run-c         no-retrieval baseline: paper split, k=0, same settings as run-a
+  decode        re-decode a finished run (RUN=<run folder name or path>) with other
+                beam-search length penalties (LENGTH_PENALTIES, default "0 0.5 1") and
+                score each; results go to <run>/decode/
 EOF
 }
 
@@ -243,6 +246,21 @@ case $job in
         export RUN_NAME=${RUN_NAME:-c_paper_k${K:-0}${VARIANT}_s$SEED} K=${K:-0} EPOCHS=${EPOCHS:-100} \
                PATIENCE=${PATIENCE:-5} DATA_DIR=${TRAIN_DIR:-data/paper_split} SKIP_SPICE=${SKIP_SPICE:-0} \
                EVAL_SETS="val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test" ;;
+    decode)
+        script=scripts/phoenix_decode.sbatch; time=01:00:00
+        : "${RUN:?set RUN to a finished run: its folder name under $RUNS_DIR, or a path}"
+        case $RUN in */*) RUN_DIR=${RUN%/} ;; *) RUN_DIR=$RUNS_DIR/$RUN ;; esac
+        for f in model.safetensors config.json settings.txt; do
+            [ -f "$RUN_DIR/$f" ] || { echo "$RUN_DIR has no $f: not a finished run" >&2; exit 1; }
+        done
+        # The run's own settings.txt names its features and caches; only a
+        # folder given now overrides it (not this script's defaults).
+        export RUN_DIR FEAT_DIR=$ORIG_FEAT_DIR CACHE_DIR=$ORIG_CACHE_DIR SCRATCH_RECAP \
+               LENGTH_PENALTIES="${LENGTH_PENALTIES:-0 0.5 1}" SKIP_SPICE=${SKIP_SPICE:-1} \
+               EVAL_SETS="${EVAL_SETS:-val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test}"
+        for lp in $LENGTH_PENALTIES; do
+            [[ $lp =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] || { echo "LENGTH_PENALTIES must be numbers of 0 or more (got $lp)" >&2; exit 1; }
+        done ;;
     expand-data)
         script=scripts/phoenix_expand.sbatch; time=02:00:00
         export EMB_DIR=${EMB_DIR:-$SCRATCH_RECAP/features} DATASTORE_DIR=${DATASTORE_DIR:-$SCRATCH_RECAP/features_unfused} \
@@ -314,7 +332,7 @@ if [ "$script" = scripts/phoenix_train.sbatch ] && [ -z "${TAG:-}" ]; then
 fi
 
 mkdir -p logs
-echo "job: $job  script: $script  ${RUN_NAME:+run: $RUNS_DIR/$RUN_NAME}"
+echo "job: $job  script: $script  ${RUN_NAME:+run: $RUNS_DIR/$RUN_NAME}${RUN_DIR:+run: $RUN_DIR}"
 
 # The commit at submission; the training job warns if the code has changed
 # by the time it starts (it reads the scripts then, not now).
@@ -332,7 +350,7 @@ if [ "$LOCAL" = 1 ]; then
     log=logs/recap-$job-$(date +%Y%m%d-%H%M%S).log
     if [ "${DRY_RUN:-0}" = 1 ]; then
         echo "bash $script 2>&1 | tee $log"
-        env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|LAYER_MERGE|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT|AUDIO_DIR|HF_HOME)=' | sort
+        env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|LAYER_MERGE|RUN_DIR|LENGTH_PENALTIES|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT|AUDIO_DIR|HF_HOME)=' | sort
         exit 0
     fi
     echo "log: $log"
@@ -347,7 +365,7 @@ if [ -n "${NOTIFY_EMAIL:-}" ]; then
 fi
 if [ "${DRY_RUN:-0}" = 1 ]; then
     printf 'sbatch'; printf ' %q' "${args[@]}" "$@" "$script"; echo
-    env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|LAYER_MERGE|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT)=' | sort
+    env | grep -E '^(RUN_NAME|K|EPOCHS|PATIENCE|SEED|DATA_DIR|FEAT_DIR|CACHE_DIR|CACHE_VARIANT|RUNS_DIR|REUSE_FROM|EVAL_SETS|SKIP_SPICE|XATTN|TRAIN_DECODER|ARCH|LR|AUDIO_POOL|AUDIO_MERGE|LORA_R|LORA_TARGETS|LORA_DROPOUT|PROJ_LR|LORA_WARMUP|PROMPT_DROPOUT|LABELS|LABELS_DIR|ZERO_AUDIO|LAYERS|LAYER_MERGE|RUN_DIR|LENGTH_PENALTIES|KEEP|SNAPSHOT_EVERY|CHECKPOINT_EVERY|RESUME_FROM|ENCODER_NAME|DECODER_NAME|CLAP|BEATS_CKPT|POOL|MATCH_FEAT_DIR|EMB_DIR|DATASTORE_DIR|CAP|DROP_PCT)=' | sort
     exit 0
 fi
 sbatch "${args[@]}" "$@" "$script"
