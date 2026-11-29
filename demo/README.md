@@ -5,9 +5,10 @@ from two trained models side by side. This folder is kept apart from the rest
 of the project: it imports from the main code and nothing in the main code
 imports it. Run everything from the repo root.
 
-**Status: phase 1.** The audio-to-caption path, the check against the finished
-runs (passed on PACE), the assets folder and the page are here. Putting it on
-a Hugging Face Space comes next.
+**Status: phase 2.** The audio-to-caption path, the check against the finished
+runs and the assets folder have passed on PACE, and the page and the script
+that assembles the Hugging Face Space are here. Tests use tiny models. The
+Space itself (ZeroGPU) is the first place the page runs with the real models.
 
 ## What the visitor sees
 
@@ -96,6 +97,42 @@ folder's `assets.json`, the one its examples were captioned with.
 A clip is read and checked before the models are asked for, so a clip that is
 too short, unreadable or silent costs no GPU time.
 
+## Putting it on a Hugging Face Space
+
+Two repos on Hugging Face: a private model repo with the assets folder, and a
+Gradio Space on ZeroGPU with the code. Their names are in `settings.py`.
+
+1. Upload the assets folder (on PACE, after `huggingface-cli login` with a
+   token that may write):
+
+   ```bash
+   huggingface-cli upload harshg97/audio-captioning-weights ~/scratch/recap/demo_assets . --repo-type model --private
+   ```
+
+2. Create the Space on the website: SDK Gradio, hardware ZeroGPU. In its
+   settings add a secret `HF_TOKEN` holding a token that may read the model
+   repo.
+
+3. Assemble the Space folder and upload it:
+
+   ```bash
+   python -m demo.build_space --out ~/scratch/recap/demo_space --assets ~/scratch/recap/demo_assets
+   huggingface-cli upload harshg97/audio-captioning-demo ~/scratch/recap/demo_space . --repo-type space
+   ```
+
+`build_space.py` copies `demo/app.py` and every project file it imports
+(found from the import statements; 27 files) and writes the Space's `app.py`,
+`README.md` (Gradio and Python version), `requirements.txt` and
+`packages.txt`. No weights, audio, tests or training code go into the folder.
+With `--assets` it checks the folder first and lists the Qwen base model to be
+downloaded when the Space is built, not each time it wakes.
+
+Versions on the Space: PyTorch 2.13.0 and Python 3.12 (ZeroGPU supports a
+fixed list; the runs were trained and evaluated with 2.15), Gradio 6.17.3,
+transformers and peft pinned as in the project. After the first build, load
+each example with "Use this clip", caption it, and compare with the stored
+captions beside it: they should be the same.
+
 ## Limits
 
 * Runs without retrieval and with single-layer BEATs features only. Others are
@@ -119,5 +156,6 @@ too short, unreadable or silent costs no GPU time.
 | `assets.py` | find, check and load the assets folder |
 | `prepare_assets.py`, `phoenix_assets.sbatch` | build the assets folder from the runs, and its Slurm job |
 | `app.py`, `requirements.txt` | the page (Gradio) and what it needs installed |
+| `build_space.py` | assemble the folder of the Hugging Face Space |
 | `check_against_run.py`, `phoenix_check.sbatch` | the check above and its Slurm job |
 | `tests/` | `python -m pytest demo/tests -q`; the page's tests are skipped where Gradio is missing |

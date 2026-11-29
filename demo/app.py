@@ -30,7 +30,7 @@ from model.device import best_device
 
 SAMPLE_RATE = 16000
 MAX_UPLOAD = "100mb"
-GPU_SECONDS = 60                # asked of ZeroGPU per clip; a 30 s clip needs a few
+GPU_SECONDS = 30                # asked of ZeroGPU per clip; a 30 s clip needs a few
 KEEP_SECONDS = (600, 1800)      # every 10 minutes, delete uploads older than 30
 
 # Gradio breaks table text anywhere, which splits words on a phone.
