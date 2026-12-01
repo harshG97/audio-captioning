@@ -152,7 +152,9 @@ and laid end to end; a last piece shorter than 2 s is dropped.
 
 Captions are put in the form of the AudioCaps training captions: lower case
 and one full stop at the end, which is the captioner's end-of-caption token.
-The language model sees the development captions only.
+The language model sees the development captions only. A development clip
+whose file name is also in validation or evaluation is left out of it and
+listed in the job's log, whether or not it is the same recording.
 
 Results go to `<run>/style_prior_clotho_<variant>/` (evaluation) and
 `..._<variant>_val/` (validation, plain decoding only), with `summary.txt`

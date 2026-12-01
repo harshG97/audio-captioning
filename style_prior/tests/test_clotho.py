@@ -111,8 +111,6 @@ def test_a_caption_file_that_is_not_utf8_is_still_read(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("change, message", [
-    (lambda raw: raw["evaluation"].update({"door 12.wav": ["A door"] * 5}), "are in both development and evaluation"),
-    (lambda raw: raw["validation"].update({"engine_idle.flac": ["An engine"] * 5}), "are in both validation and evaluation"),
     (lambda raw: raw["development"].update({"door 12.flac": ["A door"] * 5}), "two files share the clip id 'door 12'"),
     (lambda raw: raw["validation"].update({"wind.wav": ["Wind blows"] * 4 + ["  "]}), "do not have five captions"),
 ])
@@ -122,6 +120,62 @@ def test_caption_files_that_are_refused(tmp_path, change, message):
     with pytest.raises(SystemExit, match=message):
         clotho_captions.main(["--clotho_dir", str(write_clotho(tmp_path / "clotho", raw)), "--out_dir", str(tmp_path / "out")])
     assert not (tmp_path / "out").exists()
+
+
+def test_a_development_clip_named_like_a_scored_one_stays_out_of_the_language_model(tmp_path, capsys):
+    raw = {split: dict(clips) for split, clips in RAW.items()}
+    # The same recording in two splits (four captions the same), and another recording under a name already used.
+    raw["evaluation"]["door 12.wav"] = RAW["development"]["door 12.wav"][:4] + ["A door bangs shut"]
+    raw["validation"]["Rain on a roof.flac"] = ["Wind in the trees"] * 5
+    raw["validation"]["engine_idle.wav"] = ["A boat engine hums"] * 5            # validation and evaluation only
+    raw["development"]["wind.wav"] = ["Wind blows hard"] * 5                     # in no other split
+    out = tmp_path / "out"
+    clotho_captions.main(["--clotho_dir", str(write_clotho(tmp_path / "clotho", raw)), "--out_dir", str(out)])
+    printed = capsys.readouterr().out
+    assert "left out of train.csv and clotho.json: 'door 12', a name that is also in evaluation (4 of 5 captions the same there)" in printed
+    assert "left out of train.csv and clotho.json: 'Rain on a roof', a name that is also in validation (0 of 5 captions the same there)" in printed
+    assert "note: 'engine_idle' is a name in both validation and evaluation (0 of 5 captions the same)" in printed
+    assert set(pd.read_csv(out / "train.csv")["file_name"]) == {"wind.wav"}
+    assert json.loads((out / "clotho.json").read_text()) == ["wind blows hard."] * 5
+    # The scored splits are whole: they are what they are in the dataset.
+    assert len(pd.read_csv(out / "test.csv")) == 10 and len(pd.read_csv(out / "val.csv")) == 15
+    record = json.loads((out / "captions.json").read_text())
+    assert record["left_out_of_train"] == [
+        {"clip": "Rain on a roof", "also_in": "validation", "same_captions": 0},
+        {"clip": "door 12", "also_in": "evaluation", "same_captions": 4}]
+    assert record["in_validation_and_evaluation"] == [{"clip": "engine_idle", "same_captions": 0}]
+    assert record["splits"]["train"]["n_clips"] == 1 and record["splits"]["train"]["n_captions"] == 5
+    assert record["splits"]["test"]["n_clips"] == 2
+    # With no development clip left, there is nothing to train a language model on.
+    del raw["development"]["wind.wav"]
+    with pytest.raises(SystemExit, match="every development clip has a name"):
+        clotho_captions.main(["--clotho_dir", str(write_clotho(tmp_path / "clotho2", raw)), "--out_dir", str(tmp_path / "out2")])
+
+
+def test_only_the_shared_clip_is_left_out_and_matching_captions_are_counted(tmp_path, capsys):
+    raw = {split: dict(clips) for split, clips in RAW.items()}
+    raw["evaluation"]["door 12.wav"] = ["Something else entirely"] * 5
+    raw["validation"]["other birds.wav"] = ["rain falls on a tin roof"] * 5      # a development caption, another clip
+    out = tmp_path / "out"
+    clotho_captions.main(["--clotho_dir", str(write_clotho(tmp_path / "clotho", raw)), "--out_dir", str(out)])
+    train = pd.read_csv(out / "train.csv")
+    assert set(train["file_name"]) == {"Rain on a roof.wav"} and len(train) == 5
+    assert json.loads((out / "clotho.json").read_text()) == list(train["caption"])
+    assert "captions that are word for word in train.csv: val 5 of 10, test 0 of 10" in capsys.readouterr().out
+    assert json.loads((out / "captions.json").read_text())["captions_word_for_word_in_train"] == {"val": 5, "test": 0}
+
+
+def test_stops_when_the_files_are_not_separate_splits(tmp_path):
+    raw = {split: dict(clips) for split, clips in RAW.items()}
+    many = {f"clip {i}.wav": [f"Sound number {i}"] * 5 for i in range(clotho_captions.MAX_SHARED + 1)}
+    raw["development"].update(many)
+    raw["evaluation"].update(many)
+    with pytest.raises(SystemExit, match="21 development clips have a name that is also in validation or evaluation"):
+        clotho_captions.main(["--clotho_dir", str(write_clotho(tmp_path / "clotho", raw)), "--out_dir", str(tmp_path / "out")])
+    assert not (tmp_path / "out").exists()
+    del raw["development"]["clip 0.wav"]                                         # twenty: reported, not refused
+    clotho_captions.main(["--clotho_dir", str(write_clotho(tmp_path / "clotho", raw)), "--out_dir", str(tmp_path / "out")])
+    assert len(json.loads((tmp_path / "out" / "captions.json").read_text())["left_out_of_train"]) == 20
 
 
 def test_a_missing_file_or_column_is_named(tmp_path):

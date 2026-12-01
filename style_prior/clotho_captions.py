@@ -21,8 +21,16 @@ the end. That full stop is the captioner's end-of-caption token, so a
 language model trained on captions that end any other way would disagree
 with the captioner about where a caption stops. Nothing else is changed.
 
-Stops if a clip is in two splits (the language model must not see evaluation
-captions), if a clip does not have its five captions, or if two files of a
+The language model must not see captions of a clip that is scored. Clotho's
+splits are meant to share no audio, but a file name can turn up in two of
+them. A development clip whose name is also in validation or evaluation is
+therefore left out of train.csv and clotho.json, whether or not it is the
+same recording, and is listed with how many of its captions the two splits
+share. More than MAX_SHARED such clips means the files are not three
+separate splits, and the script stops. A name in both validation and
+evaluation is only reported: neither is training data here.
+
+Also stops if a clip does not have its five captions, or if two files of a
 split would share a clip id (the file name without its extension).
 """
 from __future__ import annotations
@@ -40,6 +48,7 @@ from data.access_id import build_access_id_column
 SPLITS = {"train": "development", "val": "validation", "test": "evaluation"}
 CAPTION_COLUMNS = [f"caption_{i}" for i in range(1, 6)]
 LM_SET = "clotho"
+MAX_SHARED = 20       # development clips whose name is also in a scored split, before it stops
 _ENDING = re.compile(r"[\s.!?,;:]+$")
 
 
@@ -113,18 +122,32 @@ def main(argv=None) -> None:
             raise SystemExit(f"no {path}")
         frames[split] = read_split(path)
 
-    clips = {split: set(build_access_id_column(df[["file_name"]], "clotho")["access_id"])
-             for split, df in frames.items()}
-    for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
-        shared = clips[a] & clips[b]
-        if shared:
-            raise SystemExit(f"{len(shared)} clips are in both {SPLITS[a]} and {SPLITS[b]}, e.g. "
-                             f"{sorted(shared)[:3]}")
+    ids = {split: build_access_id_column(df[["file_name"]], "clotho")["access_id"] for split, df in frames.items()}
+    clips = {split: set(ids[split]) for split in frames}
+
+    def same_captions(clip: str, a: str, b: str) -> int:
+        """How many captions the clip of that name has word for word in both splits."""
+        return len(set(frames[a]["caption"][ids[a] == clip]) & set(frames[b]["caption"][ids[b] == clip]))
+
+    left_out = [{"clip": clip, "also_in": SPLITS[other], "same_captions": same_captions(clip, "train", other)}
+                for other in ("val", "test") for clip in sorted(clips["train"] & clips[other])]
+    if len({entry["clip"] for entry in left_out}) > MAX_SHARED:
+        raise SystemExit(f"{len({entry['clip'] for entry in left_out})} development clips have a name that is also "
+                         f"in validation or evaluation, e.g. {[entry['clip'] for entry in left_out[:3]]}. These "
+                         "are not three separate splits.")
+    in_both_scored = [{"clip": clip, "same_captions": same_captions(clip, "val", "test")}
+                      for clip in sorted(clips["val"] & clips["test"])]
+    if left_out:
+        keep = ~ids["train"].isin({entry["clip"] for entry in left_out})
+        frames["train"], ids["train"] = frames["train"][keep].reset_index(drop=True), ids["train"][keep]
+        clips["train"] = set(ids["train"])
+        if not clips["train"]:
+            raise SystemExit("every development clip has a name that is also in validation or evaluation")
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     record = {"clotho_dir": str(source), "rules": "lower case, single spaces, one full stop at the end",
-              "splits": {}}
+              "left_out_of_train": left_out, "in_validation_and_evaluation": in_both_scored, "splits": {}}
     print(f"{'split':6s}{'from':>13s}{'clips':>7s}{'captions':>10s}{'mean words':>12s}"
           f"{'case':>8s}{'ending':>8s}{'spaces':>8s}")
     for split, df in frames.items():
@@ -138,6 +161,17 @@ def main(argv=None) -> None:
         write_whole(out / f"{split}.csv", df[["file_name", "caption"]].to_csv(index=False))
         print(f"{split:6s}{SPLITS[split]:>13s}{info['n_clips']:7d}{info['n_captions']:10d}"
               f"{info['mean_words']:12.2f}" + "".join(f"{info['changed'][r]:8d}" for r in ("case", "ending", "spaces")))
+    for entry in left_out:
+        print(f"left out of train.csv and {LM_SET}.json: '{entry['clip']}', a name that is also in "
+              f"{entry['also_in']} ({entry['same_captions']} of 5 captions the same there)")
+    for entry in in_both_scored:
+        print(f"note: '{entry['clip']}' is a name in both validation and evaluation "
+              f"({entry['same_captions']} of 5 captions the same)")
+    lm_set = set(frames["train"]["caption"])
+    word_for_word = {split: int(frames[split]["caption"].isin(lm_set).sum()) for split in ("val", "test")}
+    record["captions_word_for_word_in_train"] = word_for_word
+    print(f"captions that are word for word in train.csv: val {word_for_word['val']} of {len(frames['val'])}, "
+          f"test {word_for_word['test']} of {len(frames['test'])}")
     write_whole(out / f"{LM_SET}.json",
                 json.dumps(frames["train"]["caption"].tolist(), ensure_ascii=False, indent=0) + "\n")
     write_whole(out / "captions.json", json.dumps(record, indent=2) + "\n")
