@@ -18,6 +18,10 @@
 #               <run>/style_prior/ only. Settings already scored are
 #               skipped, so a resubmitted job continues where it stopped.
 #
+# Another dataset (submit.sh clotho-decode): DATASET, DATASET_FEAT_DIR and
+# HOME_CHECK are handed to decode.py, the results go to DECODE_OUT, and
+# BY_STYLE=1 adds the table with intervals (style_prior/by_style.py).
+#
 # As in the decode job, FEAT_DIR, CACHE_DIR and LABELS_DIR in the environment
 # are NOT read: the run's own settings.txt says which inputs it was trained
 # and evaluated with. DECODE_FEAT_DIR, DECODE_CACHE_DIR, DECODE_LABELS_DIR and
@@ -46,8 +50,8 @@ EVAL_SETS=${EVAL_SETS:-val:data/paper_split/val.csv:val test:data/paper_split/te
 LMS=${LMS:-short long all}             # lms: the sets to train a language model on
 BASE_LM=${BASE_LM:-gpt2}               # lms: the pretrained model each one starts from
 LM_EPOCHS=${LM_EPOCHS:-3}
-TARGETS=${TARGETS:-short long}         # decode: the styles to steer towards
-PRIORS=${PRIORS:-none zero lm}         # decode: what is subtracted
+TARGETS=${TARGETS-short long}          # decode: the styles to steer towards (TARGETS= for plain decoding only)
+PRIORS=${PRIORS-none zero lm}          # decode: what is subtracted
 PRIOR_LM=${PRIOR_LM:-all}              # decode: the language model the 'lm' prior uses
 A=${A:-0.3}                            # decode: weights of the prior
 B=${B:-0.3 0.6}                        # decode: weights of the target language model
@@ -69,7 +73,8 @@ echo "style sets and language models: $STYLE_DIR"
 if [ "$STAGE" = lms ]; then
     echo "language models: $LMS (from $BASE_LM, $LM_EPOCHS epochs)"
 else
-    echo "targets: $TARGETS  priors: $PRIORS  a: $A  b: $B  alpha: $ALPHA  eos bias: ${EOS_BIAS:-none}"
+    echo "targets: ${TARGETS:-none}  priors: ${PRIORS:-none}  a: $A  b: $B  alpha: $ALPHA  eos bias: ${EOS_BIAS:-none}"
+    [ "${DATASET:-audiocaps}" = audiocaps ] || echo "dataset: $DATASET  features: ${DATASET_FEAT_DIR:-}  results: ${DECODE_OUT:-}"
     for name in $TARGETS $([[ " $PRIORS " == *" lm "* ]] && echo "$PRIOR_LM"); do
         [ -f "$LM_ROOT/$name/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || {
             echo "no language model $LM_ROOT/$name: run the lms stage first (style_prior/submit.sh lms)" >&2; exit 1; }
@@ -158,10 +163,21 @@ BIAS_ARGS=()
 [ -z "$EOS_BIAS" ] || BIAS_ARGS=(--eos_bias $EOS_BIAS)
 SPICE_ARGS=()
 [ "${SKIP_SPICE:-1}" = 1 ] || SPICE_ARGS=(--spice)
+DATASET_ARGS=()
+if [ "${DATASET:-audiocaps}" != audiocaps ]; then
+    DATASET_ARGS=(--dataset "$DATASET" --dataset_feat_dir "${DATASET_FEAT_DIR:?set DATASET_FEAT_DIR}"
+                  --home_check "${HOME_CHECK:?set HOME_CHECK}")
+fi
+OUT_ARGS=()
+[ -z "${DECODE_OUT:-}" ] || OUT_ARGS=(--output_dir "$DECODE_OUT")
 # shellcheck disable=SC2086
 python -m style_prior.decode --run "$RUN_DIR" --sets $EVAL_SETS --scratch "$SCRATCH_RECAP" \
     --target_lm "${target_dirs[@]}" --prior $PRIORS "${PRIOR_ARGS[@]}" --a $A --b $B --alpha "$ALPHA" \
-    "${BIAS_ARGS[@]}" "${SPICE_ARGS[@]}" "${OVERRIDES[@]}"
+    "${BIAS_ARGS[@]}" "${SPICE_ARGS[@]}" "${OVERRIDES[@]}" "${DATASET_ARGS[@]}" "${OUT_ARGS[@]}"
 echo "=== summary  $(date +%T)"
-python -m style_prior.summarize "$RUN_DIR"
+python -m style_prior.summarize "$RUN_DIR" "${OUT_ARGS[@]}"
+if [ "${BY_STYLE:-0}" = 1 ]; then
+    echo "=== by reference style, with intervals  $(date +%T)"
+    python -m style_prior.by_style "$RUN_DIR" "${OUT_ARGS[@]}"
+fi
 echo "=== all done  $(date)"

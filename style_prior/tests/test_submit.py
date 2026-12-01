@@ -13,7 +13,10 @@ SUBMIT = REPO_ROOT / "style_prior" / "submit.sh"
 CLEARED = ["RUN", "RUN_DIR", "RUNS_DIR", "STYLE_DIR", "EVAL_SETS", "LMS", "BASE_LM", "LM_EPOCHS", "TARGETS",
            "PRIORS", "PRIOR_LM", "A", "B", "ALPHA", "EOS_BIAS", "SKIP_SPICE", "AFTER", "RECAP_ACCOUNT", "RECAP_QOS",
            "RECAP_GPU", "RECAP_CPUS", "RECAP_MEM", "NOTIFY_EMAIL", "LOCAL", "DRY_RUN", "STAGE",
-           "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV"]
+           "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV",
+           "BEATS_CKPT", "VARIANTS", "VARIANT", "SPLIT", "CLOTHO_DIR", "CLOTHO_DATA", "CLOTHO_FEAT_ROOT", "DATASET",
+           "DATASET_FEAT_DIR", "HOME_CHECK", "DECODE_OUT", "BY_STYLE", "COMPARE_LMS", "AUDIO_DIR", "CHECK_CSV",
+           "CHECK_SPLIT"]
 
 
 @pytest.fixture
@@ -134,3 +137,122 @@ def test_decode_job_needs_the_language_models_first(scratch):
     result = job_script(scratch, STAGE="decode", DRY_RUN="0", SKIP_CONDA="1", ALLOW_CPU="1")
     assert result.returncode != 0
     assert f"no language model {scratch}/style_prior/lms/short: run the lms stage first" in result.stderr
+
+
+# ---------- another dataset ----------
+
+def test_clotho_prepare_and_lm_jobs(scratch):
+    result = submit("clotho-prepare", scratch, RUN=RUN, BEATS_CKPT="/models/BEATs_x.pt")
+    assert settings(result) == {
+        "STAGE": "prepare", "RUN_DIR": f"{scratch}/runs/{RUN}", "BEATS_CKPT": "/models/BEATs_x.pt",
+        "VARIANTS": "first10 windows", "CLOTHO_DATA": f"{scratch}/clotho",
+        "CLOTHO_FEAT_ROOT": f"{scratch}/features_beats_clotho"}
+    command = result.stdout.splitlines()[0]
+    assert "--time=01:00:00" in command and "--job-name=recap-style-clotho-prepare" in command
+    assert command.endswith(" style_prior/phoenix_clotho.sbatch")
+
+    result = submit("clotho-lm", scratch, RUN=RUN, CLOTHO_DIR="/downloads/clotho")
+    assert settings(result) == {
+        "STAGE": "lm", "RUN_DIR": f"{scratch}/runs/{RUN}", "BASE_LM": "gpt2", "LM_EPOCHS": "3",
+        "CLOTHO_DIR": "/downloads/clotho", "CLOTHO_DATA": f"{scratch}/clotho"}
+    assert result.stdout.splitlines()[0].endswith(" style_prior/phoenix_clotho.sbatch")
+
+
+def test_clotho_decode_jobs(scratch):
+    run = f"{scratch}/runs/{RUN}"
+    common = {"STAGE": "decode", "RUN_DIR": run, "PRIOR_LM": "all", "A": "0.3", "B": "0.3 0.6", "ALPHA": "0.1",
+              "SKIP_SPICE": "1", "DATASET": "clotho", "HOME_CHECK": "val:data/paper_split/val.csv:val"}
+    # Validation: plain decoding only, in a folder of its own.
+    result = submit("clotho-decode", scratch, RUN=RUN, VARIANT="windows", SPLIT="val")
+    assert settings(result) == {
+        **common, "TARGETS": "", "PRIORS": "", "EOS_BIAS": "",
+        "EVAL_SETS": f"validation:{scratch}/clotho/val.csv:val",
+        "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_windows",
+        "DECODE_OUT": f"{run}/style_prior_clotho_windows_val"}
+    # Evaluation: the grid, and the table with intervals at the end.
+    result = submit("clotho-decode", scratch, RUN=RUN, VARIANT="first10")
+    assert settings(result) == {
+        **common, "TARGETS": "clotho long", "PRIORS": "lm", "EOS_BIAS": "-1 -2 -3 -4",
+        "EVAL_SETS": f"evaluation:{scratch}/clotho/test.csv:test",
+        "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
+        "DECODE_OUT": f"{run}/style_prior_clotho_first10", "BY_STYLE": "1"}
+    command = result.stdout.splitlines()[0]
+    assert "--job-name=recap-style-clotho-decode" in command
+    assert command.endswith(" style_prior/phoenix_style_prior.sbatch")
+    # The grid can be changed as for the run's own dataset.
+    got = settings(submit("clotho-decode", scratch, RUN=RUN, VARIANT="windows", TARGETS="clotho", EOS_BIAS="-3 -5"))
+    assert (got["TARGETS"], got["PRIORS"], got["EOS_BIAS"]) == ("clotho", "lm", "-3 -5")
+
+
+@pytest.mark.parametrize("job, env_vars, message", [
+    ("clotho-prepare", {"RUN": RUN}, "set BEATS_CKPT"),
+    ("clotho-prepare", {"RUN": RUN, "BEATS_CKPT": "/m/b.pt", "VARIANTS": "first10 whole"}, "VARIANTS are first10 and windows"),
+    ("clotho-prepare", {"RUN": RUN, "BEATS_CKPT": "/no/such.pt", "DRY_RUN": "0"}, "BEATS_CKPT=/no/such.pt not found"),
+    ("clotho-lm", {"RUN": RUN, "LM_EPOCHS": "none"}, "LM_EPOCHS"),
+    ("clotho-decode", {"RUN": RUN}, "set VARIANT"),
+    ("clotho-decode", {"RUN": RUN, "VARIANT": "whole"}, "VARIANT is first10 or windows"),
+    ("clotho-decode", {"RUN": RUN, "VARIANT": "windows", "SPLIT": "train"}, "SPLIT is val or test"),
+    ("clotho-decode", {"RUN": RUN, "VARIANT": "windows", "DRY_RUN": "0"}, "run clotho-prepare first"),
+    ("clotho-decode", {"VARIANT": "windows"}, "set RUN"),
+])
+def test_clotho_jobs_refused(scratch, job, env_vars, message):
+    result = submit(job, scratch, **env_vars)
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+def test_plain_decoding_of_the_runs_own_dataset_still_needs_a_target(scratch):
+    result = submit("decode", scratch, RUN=RUN, TARGETS="")
+    assert result.returncode != 0 and "TARGETS is empty" in result.stderr
+
+
+def clotho_script(scratch, **env_vars):
+    env = {k: v for k, v in os.environ.items() if k not in CLEARED}
+    env.update(DRY_RUN="1", SCRATCH_RECAP=str(scratch), RUN_DIR=f"{scratch}/runs/{RUN}", PROJ="/project")
+    env.update({k: str(v) for k, v in env_vars.items()})
+    return subprocess.run(["bash", str(REPO_ROOT / "style_prior" / "phoenix_clotho.sbatch")], env=env,
+                          capture_output=True, text=True, cwd=REPO_ROOT)
+
+
+def test_clotho_job_script_says_what_it_will_do(scratch):
+    prepare = clotho_script(scratch, STAGE="prepare", BEATS_CKPT="/models/BEATs_x.pt")
+    assert prepare.returncode == 0, prepare.stderr
+    assert "clotho files: /project/clotho" in prepare.stdout and f"caption files: {scratch}/clotho" in prepare.stdout
+    assert f"features: {scratch}/features_beats_clotho_<variant> for: first10 windows" in prepare.stdout
+    lm = clotho_script(scratch, STAGE="lm")
+    assert f"language model: {scratch}/style_prior/lms/clotho (from gpt2, 3 epochs), compared with: all long" in lm.stdout
+    assert "STAGE must be prepare or lm" in clotho_script(scratch, STAGE="decode").stderr
+    assert "set BEATS_CKPT" in clotho_script(scratch, STAGE="prepare").stderr
+    assert "not a finished run" in clotho_script(scratch, STAGE="lm", RUN_DIR="/nowhere").stderr
+
+
+def test_decode_job_script_names_the_other_dataset(scratch):
+    decode = job_script(scratch, STAGE="decode", TARGETS="", PRIORS="", EOS_BIAS="", DATASET="clotho",
+                        DATASET_FEAT_DIR="/feats/clotho_windows", DECODE_OUT="/run/style_prior_clotho_windows_val")
+    assert decode.returncode == 0, decode.stderr
+    assert "targets: none  priors: none  a: 0.3  b: 0.3 0.6  alpha: 0.1  eos bias: none" in decode.stdout
+    assert "dataset: clotho  features: /feats/clotho_windows  results: /run/style_prior_clotho_windows_val" in decode.stdout
+
+
+def test_another_dataset_left_in_the_shell_does_not_reach_a_plain_decode_job(scratch, tmp_path):
+    """With a stand-in for sbatch that prints what the job would be given."""
+    fake = tmp_path / "bin" / "sbatch"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/bash\nenv | grep -E '^(STAGE|DATASET|DATASET_FEAT_DIR|HOME_CHECK|DECODE_OUT|BY_STYLE)=' | sort\n")
+    fake.chmod(0o755)
+    left_over = dict(DATASET="clotho", DATASET_FEAT_DIR="/left/over/clotho", HOME_CHECK="val:x:val",
+                     DECODE_OUT="/left/over/out", BY_STYLE=1, DRY_RUN=0, PATH=f"{fake.parent}:{os.environ['PATH']}")
+    plain = submit("decode", scratch, RUN=RUN, **left_over)
+    assert plain.returncode == 0, plain.stderr
+    assert plain.stdout.split() == ["STAGE=decode"]
+    # clotho-decode sets the dataset, its features and the results folder itself; HOME_CHECK can be chosen.
+    feats = scratch / "features_beats_clotho_windows"
+    feats.mkdir()
+    (feats / "clotho_test.hdf5").write_text("")
+    (scratch / "clotho").mkdir()
+    (scratch / "clotho" / "test.csv").write_text("")
+    other = submit("clotho-decode", scratch, RUN=RUN, VARIANT="windows", **left_over)
+    assert other.returncode == 0, other.stderr
+    assert other.stdout.split() == ["BY_STYLE=1", "DATASET=clotho", f"DATASET_FEAT_DIR={feats}",
+                                    f"DECODE_OUT={scratch}/runs/{RUN}/style_prior_clotho_windows",
+                                    "HOME_CHECK=val:x:val", "STAGE=decode"]

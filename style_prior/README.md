@@ -121,6 +121,63 @@ in the set; it says nothing about another training seed. A `*` in place of an
 interval means the captions are too close to the end of the length control's
 range for one.
 
+## Another dataset (Clotho)
+
+The same captioner, trained on AudioCaps, on Clotho's clips, steered by a
+language model trained on Clotho's captions. Plan and stop rule:
+`claude/clotho-stage1-plan.md` in the project docs.
+
+What is needed on disk: Clotho's three caption CSVs, and the unpacked
+`validation/` and `evaluation/` audio, in one folder (`CLOTHO_DIR`, default
+`$PROJ/clotho`). The development audio is not used. If the audio is unpacked
+somewhere else, `CLOTHO_AUDIO_VAL` and `CLOTHO_AUDIO_TEST` name the two folders.
+
+```bash
+# once: caption files in the project's form, and features of the validation and evaluation clips
+RUN=c_paper_k0_beats-medium_s42 BEATS_CKPT=<the .pt the run's features were made with> style_prior/submit.sh clotho-prepare
+# once: the language model trained on the development captions, and how well it fits
+RUN=c_paper_k0_beats-medium_s42 style_prior/submit.sh clotho-lm
+
+# per run: plain decoding on validation with each kind of features, to pick one
+RUN=<run> VARIANT=first10 SPLIT=val style_prior/submit.sh clotho-decode
+RUN=<run> VARIANT=windows SPLIT=val style_prior/submit.sh clotho-decode
+# per run: the grid on the evaluation clips
+RUN=<run> VARIANT=windows style_prior/submit.sh clotho-decode
+```
+
+Clotho clips are 15 to 30 s long and the captioner was trained on 10 s, so
+there are two kinds of features. `first10` is the first 10 seconds. `windows`
+is up to three back-to-back 10 s windows, each encoded as a training clip is
+and laid end to end; a last piece shorter than 2 s is dropped.
+
+Captions are put in the form of the AudioCaps training captions: lower case
+and one full stop at the end, which is the captioner's end-of-caption token.
+The language model sees the development captions only.
+
+Results go to `<run>/style_prior_clotho_<variant>/` (evaluation) and
+`..._<variant>_val/` (validation, plain decoding only), with `summary.txt`
+and, for evaluation, `by_style.txt`. Its "all clips" block has the change
+against plain decoding and against the length control with intervals. The
+grid on Clotho: plain decoding, a length control that only lengthens
+(`EOS_BIAS="-1 -2 -3 -4"`), allowed tokens only, and the `clotho` and `long`
+language models with the `lm` prior. `long` is there as a contrast: it has
+the long style without Clotho's wording.
+
+There are no captions of the run's own to compare with on Clotho, so two
+other checks stand in for the "plain decoding first" rule below:
+
+* **The encoder is the run's.** Before `clotho-prepare` writes features, it
+  encodes 50 AudioCaps clips again from their audio and stops unless they
+  match the features the run was trained on.
+* **The features are for this run.** `clotho-decode` stops unless the Clotho
+  features were made with the encoder and pooling that the run's own features
+  folder records (`encoder.txt`).
+* **The model and its inputs are the run's.** Before `clotho-decode` decodes
+  Clotho, it decodes the run's own validation set plain and stops unless the
+  captions are the run's own.
+
+Only runs without retrieval and without sound labels are taken.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -178,5 +235,7 @@ range for one.
 | `decode.py` | decode a run over the grid, verify, score |
 | `summarize.py` | the table |
 | `by_style.py` | the same results by the style of each clip's references, with intervals |
-| `phoenix_style_prior.sbatch`, `submit.sh` | the Slurm job and its wrapper |
+| `clotho_captions.py` | Clotho's caption files, one row per caption, in the captioner's form |
+| `clotho_features.py` | BEATs features of long clips, checked against the run's own features |
+| `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
 | `tests/` | `python -m pytest style_prior/tests -q` |

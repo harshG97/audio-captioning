@@ -127,13 +127,21 @@ def resolve(run_dir: str, scratch: Optional[str] = None, feat_dir: Optional[str]
 
 
 def main(argv=None) -> None:
-    """Print a run's training CSV (the Slurm job builds the caption sets from it)."""
+    """Print a run's training CSV (the Slurm job builds the caption sets from
+    it), or its features folder (the other-dataset features are checked
+    against it)."""
     import argparse
-    p = argparse.ArgumentParser(description="Print the training CSV of a finished run.")
+    p = argparse.ArgumentParser(description="Print the training CSV or the features folder of a finished run.")
     p.add_argument("--run", required=True)
     p.add_argument("--train_csv", default=None, help="Use this file instead of the run's own")
+    p.add_argument("--show", default="train_csv", choices=["train_csv", "feat_dir"])
+    p.add_argument("--scratch", default=os.environ.get("SCRATCH_RECAP"),
+                   help="Where to look for folders the run recorded on another machine")
     args = p.parse_args(argv)
-    print(train_csv_of(args.run.rstrip("/"), args.train_csv))
+    if args.show == "feat_dir":
+        print(resolve(args.run, scratch=args.scratch, train_csv=args.train_csv).feat_dir)
+    else:
+        print(train_csv_of(args.run.rstrip("/"), args.train_csv))
 
 
 if __name__ == "__main__":

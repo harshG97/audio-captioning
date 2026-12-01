@@ -18,6 +18,15 @@ Order of work, each step skipped when its result is already there:
                its own, no language model. Decoded whenever a fusion is.
   4. fusion    every target LM x prior x a x b.
 
+Another dataset (--dataset clotho): the run's captioner on clips of a dataset
+it was not trained on. There are no captions of the run's own to compare
+with, so the inputs are checked in two other ways. The features come from
+style_prior.clotho_features, which proves its encoder against the features
+the run was trained on. And before anything is decoded here, one of the run's
+own evaluation sets (--home_check) is decoded plain and must give the run's
+own captions, as in step 1. Only runs without retrieval and without sound
+labels are taken, and the results need a folder of their own (--output_dir).
+
 Writes only into <run>/style_prior/ (or --output_dir):
     inputs.txt                                    what the results were made with
     base/preds_<set>.json, metrics_<set>.json
@@ -34,6 +43,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import h5py
@@ -41,7 +51,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from data.access_id import build_access_id_column
+from data.access_id import DATASETS, build_access_id_column
 from evaluate import _build_prompt_ids, clean_prediction, generate_caption
 from model.device import best_device
 from model.prefix_lm import AudioPrefixConfig, load_captioner
@@ -60,7 +70,7 @@ NUM_BEAMS = 3
 MAX_NEW_TOKENS = 60
 LENGTH_PENALTY = 0.0
 MAX_PROMPT_LENGTH = 126
-DATASET = "audiocaps"
+DATASET = "audiocaps"       # the dataset the runs were trained and evaluated on
 DEFAULT_SETS = ["val:data/paper_split/val.csv:val", "test:data/paper_split/test.csv:test"]
 MAX_DIFFERENT = 0.05        # share of clips whose base caption may differ from the run's own
 PRIORS = ("none", "zero", "lm")
@@ -93,6 +103,36 @@ def parse_sets(specs: list[str]) -> list[tuple[str, str, str]]:
     return sets
 
 
+@dataclass
+class OtherDataset:
+    """Clips of a dataset the run was not trained on, with features made for
+    them by style_prior.clotho_features."""
+    name: str
+    feat_dir: str
+
+    def features(self, split: str) -> str:
+        return f"{self.feat_dir}/{self.name}_{split}.hdf5"
+
+    def encoder(self) -> str:
+        """What the features folder says it was made with."""
+        path = Path(self.feat_dir, "features.txt")
+        if not path.is_file():
+            raise SystemExit(f"{self.feat_dir} has no features.txt: not a folder made by style_prior.clotho_features")
+        return path.read_text().strip()
+
+    def require_encoder_of(self, home_feat_dir: str) -> None:
+        """These features were checked against one features folder when they
+        were made. Stop unless the run was trained on features made the same way."""
+        path = Path(home_feat_dir, "encoder.txt")
+        if not path.is_file():
+            raise SystemExit(f"{home_feat_dir} (the run's features) has no encoder.txt, so it cannot be told "
+                             f"whether {self.feat_dir} was made with the same encoder")
+        home = path.read_text().strip()
+        if not self.encoder().startswith(home + " variant="):
+            raise SystemExit(f"{self.feat_dir} was made with '{self.encoder()}', but the run was trained on "
+                             f"features made with '{home}'")
+
+
 class Captioner:
     """A finished run, loaded once, and its inputs."""
 
@@ -123,26 +163,40 @@ class Captioner:
     def prompt_has_more_than_base(self) -> bool:
         return self.labels_k > 0 or self.inputs.k > 0
 
-    def decode_set(self, csv_path: str, split: str, make_processor: Optional[ProcessorFactory]) -> dict:
+    def decode_set(self, csv_path: str, split: str, make_processor: Optional[ProcessorFactory],
+                   other: Optional[OtherDataset] = None) -> dict:
         """Captions for one evaluation set, in the format evaluate.py writes.
 
         The loop is evaluate.main's. The one difference is the logits
         processor that make_processor returns for each clip (None: plain
-        decoding).
+        decoding). With `other`, the clips are another dataset's: their
+        features come from its folder, and nothing is retrieved for them.
         """
-        df = build_access_id_column(pd.read_csv(csv_path), DATASET)
+        df = build_access_id_column(pd.read_csv(csv_path), other.name if other else DATASET)
         if "caption" not in df.columns:
             raise SystemExit(f"{csv_path} has no 'caption' column")
-        cache = json.loads(Path(self.inputs.cache(split)).read_text())
-        labels_path = self.inputs.labels_file(split)
-        sound_labels = json.loads(Path(labels_path).read_text()) if self.labels_k > 0 else None
         references: dict[str, list[str]] = {}
         for access_id, caption in zip(df["access_id"].astype(str), df["caption"].astype(str)):
             references.setdefault(access_id, []).append(caption)
+        if other:
+            if self.prompt_has_more_than_base:
+                raise SystemExit(f"{self.inputs.run_dir} was trained with retrieved captions or sound labels in "
+                                 f"its prompt; there are none for {other.name}")
+            features_path, cache_path = other.features(split), "(no retrieval)"
+            cache, sound_labels = {access_id: [] for access_id in references}, None
+        else:
+            features_path, cache_path = self.inputs.features(split), self.inputs.cache(split)
+            cache = json.loads(Path(cache_path).read_text())
+            labels_path = self.inputs.labels_file(split)
+            sound_labels = json.loads(Path(labels_path).read_text()) if self.labels_k > 0 else None
 
         predictions: dict[str, dict] = {}
-        with h5py.File(self.inputs.features(split), "r") as h5f:
+        with h5py.File(features_path, "r") as h5f:
             available = set(h5f.keys())
+            if other and set(references) - available:
+                lost = sorted(set(references) - available)
+                raise SystemExit(f"{len(lost)} clips of {csv_path} have no features in {features_path}, "
+                                 f"e.g. {lost[0]}")
             for access_id in (a for a in references if a in available and a in cache):
                 labels_for_prompt = None
                 if sound_labels is not None:
@@ -172,15 +226,18 @@ class Captioner:
                     "stop_reason": stop_reason, "cut_by_postprocessing": cut != raw,
                 }
         if not predictions:
-            raise SystemExit(f"no clip of {csv_path} is in both {self.inputs.features(split)} and "
-                             f"{self.inputs.cache(split)}")
+            raise SystemExit(f"no clip of {csv_path} is in both {features_path} and {cache_path}")
         return predictions
 
 
 # ---------- results folder ----------
 
-def inputs_record(inputs: run_settings.RunInputs, sets: list[tuple[str, str, str]]) -> str:
+def inputs_record(inputs: run_settings.RunInputs, sets: list[tuple[str, str, str]],
+                  other: Optional[OtherDataset] = None, home_check: Optional[tuple[str, str, str]] = None) -> str:
     lines = [f"{key}={value}" for key, value in inputs.record().items()]
+    if other:       # only then, so the record of a run's own dataset stays what it always was
+        lines += [f"DATASET={other.name}", f"DATASET_FEAT_DIR={other.feat_dir}", f"DATASET_FEATURES={other.encoder()}",
+                  "HOME_CHECK=" + ":".join(home_check)]
     lines += [f"SET_{name}={csv}:{split}" for name, csv, split in sets]
     lines.append(f"DECODING=beams {NUM_BEAMS}, length penalty {fmt(LENGTH_PENALTY)}, "
                  f"up to {MAX_NEW_TOKENS} new tokens")
@@ -293,6 +350,14 @@ def main(argv=None) -> None:
     p.add_argument("--eos_bias", type=float, nargs="*", default=[],
                    help="Length control: values added to the log-probability of ending the caption")
     p.add_argument("--output_dir", default=None, help="Default: <run>/style_prior")
+    p.add_argument("--dataset", default=DATASET, choices=DATASETS,
+                   help="The dataset of --sets. Another one than the run's own needs --dataset_feat_dir, "
+                        "--home_check and --output_dir.")
+    p.add_argument("--dataset_feat_dir", default=None,
+                   help="Features of that other dataset, made by style_prior.clotho_features")
+    p.add_argument("--home_check", default=None, metavar="NAME:CSV:SPLIT",
+                   help="One of the run's own evaluation sets, decoded plain first: it must give the run's "
+                        "own captions (preds_<name>.json)")
     p.add_argument("--scratch", default=os.environ.get("SCRATCH_RECAP"),
                    help="Where to look for folders the run recorded on another machine")
     p.add_argument("--feat_dir", default=None, help="Use these features instead of the run's own (on purpose)")
@@ -326,18 +391,41 @@ def main(argv=None) -> None:
                                   train_csv=args.train_csv)
     for note in inputs.notes:
         print("note:", note)
-    for _, csv, split in sets:
-        for f in [csv, *inputs.needed(split)]:
-            if not os.path.isfile(f):
-                raise SystemExit(f"missing {f}")
+    other = home = None
+    if args.dataset != DATASET:
+        for option in ("dataset_feat_dir", "home_check", "output_dir"):
+            if not getattr(args, option):
+                raise SystemExit(f"--dataset {args.dataset} is not the run's own dataset: it needs --{option}")
+        other = OtherDataset(args.dataset, args.dataset_feat_dir.rstrip("/"))
+        other.require_encoder_of(inputs.feat_dir)
+        home, = parse_sets([args.home_check])
+        if not Path(inputs.run_dir, f"preds_{home[0]}.json").is_file():
+            raise SystemExit(f"{inputs.run_dir} has no preds_{home[0]}.json to check plain decoding against")
+        if Path(args.output_dir).resolve() == Path(inputs.run_dir, "style_prior").resolve():
+            raise SystemExit(f"{args.output_dir} holds the results on the run's own dataset; give "
+                             f"{args.dataset} its own --output_dir")
+    elif args.dataset_feat_dir or args.home_check:
+        raise SystemExit("--dataset_feat_dir and --home_check go with a --dataset other than the run's own")
+    needed = [f for _, csv, split in sets for f in ([csv, other.features(split)] if other
+                                                    else [csv, *inputs.needed(split)])]
+    if home:
+        needed += [home[1], *inputs.needed(home[2])]
+    for f in needed:
+        if not os.path.isfile(f):
+            raise SystemExit(f"missing {f}")
     out = Path(args.output_dir) if args.output_dir else Path(inputs.run_dir, "style_prior")
     print(f"run: {inputs.run_dir}")
     print(f"K={inputs.k} features: {inputs.feat_dir}  caches: {inputs.cache_dir}  "
           f"labels: {f'{inputs.labels} from {inputs.labels_dir}' if inputs.labels else 'none'}")
+    if other:
+        print(f"dataset: {other.name}  features: {other.feat_dir} ({other.encoder()})")
     print(f"results: {out}")
 
     device = torch.device(args.device) if args.device else best_device()
     captioner = Captioner(inputs, device)
+    if other and captioner.prompt_has_more_than_base:
+        raise SystemExit(f"{inputs.run_dir} was trained with retrieved captions or sound labels in its prompt. "
+                         f"This version decodes {other.name} with runs that have neither.")
     tokenizer = captioner.tokenizer
     prefix = lm_prefix_ids(tokenizer, captioner.start_id)
     # Every language model is checked now, before the first caption is decoded.
@@ -346,7 +434,23 @@ def main(argv=None) -> None:
     if args.target_lm and "zero" in priors and captioner.zero_audio:
         raise SystemExit(f"{inputs.run_dir} is a no-audio control: its audio is zero already, so the 'zero' "
                          "prior would subtract the captioner from itself")
-    guard_folder(out, inputs_record(inputs, sets))
+    guard_folder(out, inputs_record(inputs, sets, other, home))
+
+    if other:
+        # 0. The model and its inputs are the run's own: one of its evaluation sets, decoded plain.
+        name, csv, split = home
+        marker = out / "home_check.json"
+        if marker.is_file():
+            print(f"=== skip the home check on {name} (done)")
+        else:
+            print(f"=== home check: plain decoding of the run's own {name} set  {time.strftime('%T')}", flush=True)
+            preds = captioner.decode_set(csv, split, None)
+            if not verify_base(inputs.run_dir, name, preds):
+                raise SystemExit(
+                    f"STOPPED: plain decoding does not give the run's own captions for {name}, so the model is "
+                    f"not seeing the inputs it was trained and evaluated with. Used: features {inputs.feat_dir}, "
+                    f"caches {inputs.cache_dir}. Nothing of {other.name} was decoded.")
+            write_json(marker, {"set": name, "csv": csv, "split": split, "clips": len(preds)})
 
     def run_config(folder: Path, stem: str, label: str, make_processor: Optional[ProcessorFactory]) -> None:
         folder.mkdir(parents=True, exist_ok=True)
@@ -362,10 +466,10 @@ def main(argv=None) -> None:
             else:
                 print(f"=== {label} / {name}  {time.strftime('%T')}", flush=True)
                 began = time.time()
-                preds = captioner.decode_set(csv, split, make_processor)
+                preds = captioner.decode_set(csv, split, make_processor, other)
                 took = time.time() - began
                 print(f"    {len(preds)} clips in {took:.0f} s ({took / len(preds):.2f} s per clip)", flush=True)
-            if make_processor is None and not verify_base(inputs.run_dir, name, preds):
+            if make_processor is None and not other and not verify_base(inputs.run_dir, name, preds):
                 # Leave nothing a later job could take for valid results.
                 preds_path.unlink(missing_ok=True)
                 if not any(out.rglob("*.json")):
