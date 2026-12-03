@@ -86,9 +86,13 @@ case $job in
     clotho-prepare) time=01:00:00 ;;
     clotho-lm) time=00:30:00 ;;
     clotho-decode) time=04:00:00 ;;
-    clotho-tune) time=08:00:00 ;;
-    clotho-confirm) time=03:00:00 ;;
-    clotho-fense) time=01:00:00 ;;
+    # From the seconds per clip the decode jobs logged (0.23 plain, about 0.3 with one language
+    # model, 0.4 to 0.6 with two and longer captions): the default grid is about 5 hours, a
+    # confirming run about 40 minutes, FENSE about 5. A job that is cut off continues when
+    # submitted again; another limit can be given after the job name (--time=...).
+    clotho-tune) time=07:00:00 ;;
+    clotho-confirm) time=01:30:00 ;;
+    clotho-fense) time=00:30:00 ;;
     *) echo "unknown job: $job" >&2; usage >&2; exit 1 ;;
 esac
 

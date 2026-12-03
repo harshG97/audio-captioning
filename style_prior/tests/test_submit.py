@@ -271,13 +271,16 @@ def test_clotho_tune_job(scratch):
         "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
         "DECODE_OUT": f"{run}/style_prior_clotho_first10_val"}        # where plain decoding of validation already is
     command = result.stdout.splitlines()[0]
-    assert "--time=08:00:00" in command and "--job-name=recap-style-clotho-tune" in command
+    assert "--time=07:00:00" in command and "--job-name=recap-style-clotho-tune" in command
     assert command.endswith(" style_prior/phoenix_style_prior.sbatch")
     # The grid can be widened; the job then decodes only what is new.
     got = settings(submit("clotho-tune", scratch, RUN=RUN, VARIANT="first10", B="1.5 1.8", PUSH="-3", A="0.9",
                           PRIORS="lm", SPLIT="test", BY_STYLE="1"))
     assert (got["B"], got["PUSH"], got["A"], got["PRIORS"]) == ("1.5 1.8", "-3", "0.9", "lm")
     assert got["EVAL_SETS"].startswith("validation:") and "BY_STYLE" not in got        # validation, whatever the shell says
+    # Another time limit goes after the job name: sbatch takes the last one.
+    command = submit("clotho-tune", scratch, "--time=05:00:00", RUN=RUN, VARIANT="first10").stdout.splitlines()[0]
+    assert command.index("--time=07:00:00") < command.index("--time=05:00:00") < command.index("style_prior/phoenix")
     # No push at all is a choice too.
     assert settings(submit("clotho-tune", scratch, RUN=RUN, VARIANT="first10", PUSH="0"))["PUSH"] == "0"
 
@@ -292,7 +295,7 @@ def test_clotho_confirm_job(scratch):
         "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
         "DECODE_OUT": f"{run}/style_prior_clotho_first10", "BY_STYLE": "1",
         "TUNED": f"{scratch}/style_prior/clotho_tuned_first10.json", "FENSE_DIR": f"{scratch}/style_prior/fense"}
-    assert "--time=03:00:00" in result.stdout.splitlines()[0]
+    assert "--time=01:30:00" in result.stdout.splitlines()[0]
     got = settings(submit("clotho-confirm", scratch, RUN=RUN, VARIANT="windows", STYLE_DIR="/style", TUNED="/t.json"))
     assert (got["TUNED"], got["FENSE_DIR"]) == ("/t.json", "/style/fense")
     got = settings(submit("clotho-confirm", scratch, RUN=RUN, VARIANT="windows", STYLE_DIR="/style"))
@@ -307,7 +310,7 @@ def test_clotho_fense_job(scratch):
         "EVAL_SETS": f"evaluation:{scratch}/clotho/test.csv:test",
         "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
         "DECODE_OUT": f"{run}/style_prior_clotho_first10", "FENSE_DIR": f"{scratch}/style_prior/fense"}
-    assert "--time=01:00:00" in result.stdout.splitlines()[0]
+    assert "--time=00:30:00" in result.stdout.splitlines()[0]
     got = settings(submit("clotho-fense", scratch, RUN=RUN, VARIANT="first10", SPLIT="val", FENSE_DIR="/models/fense"))
     assert (got["DECODE_OUT"], got["FENSE_DIR"]) == (f"{run}/style_prior_clotho_first10_val", "/models/fense")
     assert got["EVAL_SETS"].startswith("validation:")
