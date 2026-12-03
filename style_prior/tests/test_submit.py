@@ -16,7 +16,7 @@ CLEARED = ["RUN", "RUN_DIR", "RUNS_DIR", "STYLE_DIR", "EVAL_SETS", "LMS", "BASE_
            "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV",
            "BEATS_CKPT", "VARIANTS", "VARIANT", "SPLIT", "CLOTHO_DIR", "CLOTHO_DATA", "CLOTHO_FEAT_ROOT", "DATASET",
            "DATASET_FEAT_DIR", "HOME_CHECK", "DECODE_OUT", "BY_STYLE", "COMPARE_LMS", "AUDIO_DIR", "CHECK_CSV",
-           "CHECK_SPLIT"]
+           "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR"]
 
 
 @pytest.fixture
@@ -62,7 +62,7 @@ def test_decode_job(scratch):
     assert settings(result) == {
         "STAGE": "decode", "RUN_DIR": f"{scratch}/runs/{RUN}", "TARGETS": "short long", "PRIORS": "none zero lm",
         "PRIOR_LM": "all", "A": "0.3", "B": "0.3 0.6", "ALPHA": "0.1", "EOS_BIAS": "-2 -1 1 2", "SKIP_SPICE": "1",
-        "EVAL_SETS": "val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test"}
+        "PUSH": "0", "EVAL_SETS": "val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test"}
     command = result.stdout.splitlines()[0]
     assert "--time=06:00:00" in command and "--dependency=afterok:123" in command
     assert command.endswith(" --exclude=node1 style_prior/phoenix_style_prior.sbatch")
@@ -129,7 +129,7 @@ def test_job_script_says_what_it_will_do(scratch):
 
 
 def test_job_script_refuses_a_bad_stage_or_run(scratch):
-    assert "STAGE must be lms or decode" in job_script(scratch, STAGE="train").stderr
+    assert "STAGE must be lms, decode, confirm or fense" in job_script(scratch, STAGE="train").stderr
     assert "not a finished run" in job_script(scratch, STAGE="lms", RUN_DIR="/nowhere").stderr
 
 
@@ -161,7 +161,7 @@ def test_clotho_prepare_and_lm_jobs(scratch):
 def test_clotho_decode_jobs(scratch):
     run = f"{scratch}/runs/{RUN}"
     common = {"STAGE": "decode", "RUN_DIR": run, "PRIOR_LM": "all", "A": "0.3", "B": "0.3 0.6", "ALPHA": "0.1",
-              "SKIP_SPICE": "1", "DATASET": "clotho", "HOME_CHECK": "val:data/paper_split/val.csv:val"}
+              "PUSH": "0", "SKIP_SPICE": "1", "DATASET": "clotho", "HOME_CHECK": "val:data/paper_split/val.csv:val"}
     # Validation: plain decoding only, in a folder of its own.
     result = submit("clotho-decode", scratch, RUN=RUN, VARIANT="windows", SPLIT="val")
     assert settings(result) == {
@@ -256,3 +256,131 @@ def test_another_dataset_left_in_the_shell_does_not_reach_a_plain_decode_job(scr
     assert other.stdout.split() == ["BY_STYLE=1", "DATASET=clotho", f"DATASET_FEAT_DIR={feats}",
                                     f"DECODE_OUT={scratch}/runs/{RUN}/style_prior_clotho_windows",
                                     "HOME_CHECK=val:x:val", "STAGE=decode"]
+
+
+# ---------- tuning on validation, confirming on evaluation, FENSE ----------
+
+def test_clotho_tune_job(scratch):
+    run = f"{scratch}/runs/{RUN}"
+    result = submit("clotho-tune", scratch, RUN=RUN, VARIANT="first10")
+    assert settings(result) == {
+        "STAGE": "decode", "RUN_DIR": run, "TARGETS": "clotho", "PRIORS": "none lm", "PRIOR_LM": "all",
+        "A": "0.3 0.6", "B": "0.3 0.6 0.9 1.2", "PUSH": "0 -1 -2", "ALPHA": "0.1", "EOS_BIAS": "-1 -2 -3 -4",
+        "SKIP_SPICE": "1", "DATASET": "clotho", "HOME_CHECK": "val:data/paper_split/val.csv:val",
+        "EVAL_SETS": f"validation:{scratch}/clotho/val.csv:val",
+        "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
+        "DECODE_OUT": f"{run}/style_prior_clotho_first10_val"}        # where plain decoding of validation already is
+    command = result.stdout.splitlines()[0]
+    assert "--time=08:00:00" in command and "--job-name=recap-style-clotho-tune" in command
+    assert command.endswith(" style_prior/phoenix_style_prior.sbatch")
+    # The grid can be widened; the job then decodes only what is new.
+    got = settings(submit("clotho-tune", scratch, RUN=RUN, VARIANT="first10", B="1.5 1.8", PUSH="-3", A="0.9",
+                          PRIORS="lm", SPLIT="test", BY_STYLE="1"))
+    assert (got["B"], got["PUSH"], got["A"], got["PRIORS"]) == ("1.5 1.8", "-3", "0.9", "lm")
+    assert got["EVAL_SETS"].startswith("validation:") and "BY_STYLE" not in got        # validation, whatever the shell says
+    # No push at all is a choice too.
+    assert settings(submit("clotho-tune", scratch, RUN=RUN, VARIANT="first10", PUSH="0"))["PUSH"] == "0"
+
+
+def test_clotho_confirm_job(scratch):
+    run = f"{scratch}/runs/{RUN}"
+    result = submit("clotho-confirm", scratch, RUN=RUN, VARIANT="first10", TARGETS="long", B="9", PUSH="-9")
+    assert settings(result) == {
+        "STAGE": "confirm", "RUN_DIR": run, "PRIOR_LM": "all", "ALPHA": "0.1", "EOS_BIAS": "-1 -2 -3 -4",
+        "SKIP_SPICE": "1", "DATASET": "clotho", "HOME_CHECK": "val:data/paper_split/val.csv:val",
+        "EVAL_SETS": f"evaluation:{scratch}/clotho/test.csv:test",
+        "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
+        "DECODE_OUT": f"{run}/style_prior_clotho_first10", "BY_STYLE": "1",
+        "TUNED": f"{scratch}/style_prior/clotho_tuned_first10.json", "FENSE_DIR": f"{scratch}/style_prior/fense"}
+    assert "--time=03:00:00" in result.stdout.splitlines()[0]
+    got = settings(submit("clotho-confirm", scratch, RUN=RUN, VARIANT="windows", STYLE_DIR="/style", TUNED="/t.json"))
+    assert (got["TUNED"], got["FENSE_DIR"]) == ("/t.json", "/style/fense")
+    got = settings(submit("clotho-confirm", scratch, RUN=RUN, VARIANT="windows", STYLE_DIR="/style"))
+    assert got["TUNED"] == "/style/clotho_tuned_windows.json"
+
+
+def test_clotho_fense_job(scratch):
+    run = f"{scratch}/runs/{RUN}"
+    result = submit("clotho-fense", scratch, RUN=RUN, VARIANT="first10")
+    assert settings(result) == {
+        "STAGE": "fense", "RUN_DIR": run, "DATASET": "clotho", "HOME_CHECK": "val:data/paper_split/val.csv:val",
+        "EVAL_SETS": f"evaluation:{scratch}/clotho/test.csv:test",
+        "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
+        "DECODE_OUT": f"{run}/style_prior_clotho_first10", "FENSE_DIR": f"{scratch}/style_prior/fense"}
+    assert "--time=01:00:00" in result.stdout.splitlines()[0]
+    got = settings(submit("clotho-fense", scratch, RUN=RUN, VARIANT="first10", SPLIT="val", FENSE_DIR="/models/fense"))
+    assert (got["DECODE_OUT"], got["FENSE_DIR"]) == (f"{run}/style_prior_clotho_first10_val", "/models/fense")
+    assert got["EVAL_SETS"].startswith("validation:")
+
+
+def clotho_files(scratch, split, variant="first10"):
+    feats = scratch / f"features_beats_clotho_{variant}"
+    feats.mkdir(exist_ok=True)
+    (feats / f"clotho_{split}.hdf5").write_text("")
+    (scratch / "clotho").mkdir(exist_ok=True)
+    (scratch / "clotho" / f"{split}.csv").write_text("")
+
+
+@pytest.mark.parametrize("job, env_vars, message", [
+    ("clotho-tune", {"RUN": RUN}, "set VARIANT"),
+    ("clotho-tune", {"RUN": RUN, "VARIANT": "first10", "PUSH": "strong"}, "PUSH must be numbers"),
+    ("clotho-tune", {"RUN": RUN, "VARIANT": "first10", "B": "big"}, "B must be numbers"),
+    ("clotho-tune", {"RUN": RUN, "VARIANT": "first10", "DRY_RUN": "0"}, "run clotho-prepare first"),
+    ("clotho-confirm", {"RUN": RUN, "VARIANT": "whole"}, "VARIANT is first10 or windows"),
+    ("clotho-confirm", {"RUN": RUN, "VARIANT": "first10", "DRY_RUN": "0"}, "pick the settings first (python -m style_prior.tune"),
+    ("clotho-fense", {"RUN": RUN, "VARIANT": "first10", "SPLIT": "train"}, "SPLIT is val or test"),
+])
+def test_tuning_jobs_refused(scratch, job, env_vars, message):
+    result = submit(job, scratch, **env_vars)
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
+def test_fense_is_refused_where_nothing_is_decoded(scratch):
+    clotho_files(scratch, "test")
+    result = submit("clotho-fense", scratch, RUN=RUN, VARIANT="first10", DRY_RUN=0)
+    assert result.returncode != 0
+    assert f"no {scratch}/runs/{RUN}/style_prior_clotho_first10: nothing is decoded there yet" in result.stderr
+
+
+def test_what_reaches_the_tuning_jobs_is_what_submit_sets(scratch, tmp_path):
+    """With a stand-in for sbatch that prints what the job would be given."""
+    fake = tmp_path / "bin" / "sbatch"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/bash\nenv | grep -E '^(STAGE|DECODE_OUT|BY_STYLE|TUNED|PUSH|TARGETS|EOS_BIAS)=' | sort\n")
+    fake.chmod(0o755)
+    left_over = dict(BY_STYLE=1, TUNED="/left/over/tuned.json", DECODE_OUT="/left/over/out", DRY_RUN=0,
+                     PATH=f"{fake.parent}:{os.environ['PATH']}")
+    run = f"{scratch}/runs/{RUN}"
+    for split in ("val", "test"):
+        clotho_files(scratch, split)
+    tune = submit("clotho-tune", scratch, RUN=RUN, VARIANT="first10", **left_over)
+    assert tune.returncode == 0, tune.stderr
+    assert tune.stdout.split("\n")[:-1] == [f"DECODE_OUT={run}/style_prior_clotho_first10_val", "EOS_BIAS=-1 -2 -3 -4",
+                                            "PUSH=0 -1 -2", "STAGE=decode", "TARGETS=clotho"]
+    # A plain decode job is given neither the picks nor the results folder left in the shell by a tuning session.
+    plain = submit("decode", scratch, RUN=RUN, **left_over)
+    assert plain.returncode == 0, plain.stderr
+    assert plain.stdout.split("\n")[:-1] == ["EOS_BIAS=-2 -1 1 2", "PUSH=0", "STAGE=decode", "TARGETS=short long"]
+    picks = tmp_path / "tuned.json"
+    picks.write_text("{}")
+    confirm = submit("clotho-confirm", scratch, RUN=RUN, VARIANT="first10", **{**left_over, "TUNED": picks})
+    assert confirm.returncode == 0, confirm.stderr
+    assert confirm.stdout.split("\n")[:-1] == ["BY_STYLE=1", f"DECODE_OUT={run}/style_prior_clotho_first10",
+                                               "EOS_BIAS=-1 -2 -3 -4", "STAGE=confirm", f"TUNED={picks}"]
+
+
+def test_job_script_says_what_the_new_stages_will_do(scratch):
+    confirm = job_script(scratch, STAGE="confirm", TUNED="/style/tuned.json", EOS_BIAS="-1 -2", DATASET="clotho",
+                         DATASET_FEAT_DIR="/feats/first10", DECODE_OUT="/run/style_prior_clotho_first10")
+    assert confirm.returncode == 0, confirm.stderr
+    assert f"picks: /style/tuned.json  alpha: 0.1  eos bias: -1 -2  FENSE models: {scratch}/style_prior/fense" in confirm.stdout
+    assert "dataset: clotho  features: /feats/first10  results: /run/style_prior_clotho_first10" in confirm.stdout
+    assert "set TUNED" in job_script(scratch, STAGE="confirm").stderr
+    missing = job_script(scratch, STAGE="confirm", TUNED="/nowhere/tuned.json", DRY_RUN="0", SKIP_CONDA="1", ALLOW_CPU="1")
+    assert missing.returncode != 0 and "no /nowhere/tuned.json: pick the settings first" in missing.stderr
+    fense = job_script(scratch, STAGE="fense", DECODE_OUT="/run/style_prior_clotho_first10", FENSE_DIR="/models/fense")
+    assert "FENSE of the results in: /run/style_prior_clotho_first10  models: /models/fense" in fense.stdout
+    assert f"FENSE of the results in: {scratch}/runs/{RUN}/style_prior  models:" in job_script(scratch, STAGE="fense").stdout
+    tune = job_script(scratch, STAGE="decode", TARGETS="clotho", PRIORS="none lm", PUSH="0 -1 -2", EOS_BIAS="-1")
+    assert "targets: clotho  priors: none lm  a: 0.3  b: 0.3 0.6  alpha: 0.1  eos bias: -1  push: 0 -1 -2" in tune.stdout

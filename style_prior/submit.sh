@@ -11,6 +11,12 @@
 #   RUN=<run> VARIANT=windows SPLIT=val style_prior/submit.sh clotho-decode   plain decoding on validation
 #   RUN=<run> VARIANT=windows style_prior/submit.sh clotho-decode             the grid on evaluation
 #
+# Tuning on Clotho validation, then one confirming run (see README.md, "Tuning and confirming"):
+#   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-tune       the tuning grid on validation
+#   python -m style_prior.tune <val results of every run> --output <TUNED>     pick (no job; seconds)
+#   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-confirm    the picks on evaluation, with intervals
+#   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-fense      FENSE of what is decoded
+#
 # RUN is a finished run: its folder name under RUNS_DIR ($SCRATCH_RECAP/runs),
 # or a path. Cluster settings are the ones scripts/submit.sh uses
 # (RECAP_ACCOUNT, RECAP_QOS, RECAP_GPU, RECAP_CPUS, RECAP_MEM, NOTIFY_EMAIL).
@@ -25,6 +31,11 @@
 #                    CLOTHO_AUDIO_VAL, CLOTHO_AUDIO_TEST [$CLOTHO_DIR/validation, $CLOTHO_DIR/evaluation]
 #   clotho-decode:   VARIANT (first10 or windows)  SPLIT [test; val decodes plain only]
 #                    TARGETS ["clotho long"]  PRIORS [lm]  EOS_BIAS ["-1 -2 -3 -4"]
+#   clotho-tune:     VARIANT  TARGETS [clotho]  PRIORS ["none lm"]  A ["0.3 0.6"]  B ["0.3 0.6 0.9 1.2"]
+#                    PUSH ["0 -1 -2", the length push inside the fusion]  EOS_BIAS ["-1 -2 -3 -4"]
+#   clotho-confirm:  VARIANT  TUNED [$STYLE_DIR/clotho_tuned_<VARIANT>.json, written by style_prior.tune]
+#   clotho-fense:    VARIANT  SPLIT [test; val scores the validation results]
+#   FENSE_DIR [$STYLE_DIR/fense, the two FENSE models: python -m style_prior.fense --download --models_dir ...]
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
 #   AFTER=<job id>   start only after that job ended well (decode after lms)
 #   DRY_RUN=1        print the sbatch command and the settings instead of submitting
@@ -53,6 +64,15 @@ jobs:
   clotho-decode   decode RUN on Clotho with the features of VARIANT. SPLIT=val: plain
             decoding of the validation clips. Default: the grid on the evaluation
             clips. Results go to <run>/style_prior_clotho_<VARIANT>[_val]/.
+  clotho-tune     the tuning grid on Clotho's validation clips: the weights, with and
+            without a prior, with and without a length push, and the length control.
+            Results go to <run>/style_prior_clotho_<VARIANT>_val/. Once per run; then
+            pick with: python -m style_prior.tune <those folders> --output <TUNED>
+  clotho-confirm  decode the picked settings (TUNED) on the evaluation clips and read
+            them against plain decoding and the tuned length control, with intervals,
+            for CIDEr and FENSE. Once per run, after the pick.
+  clotho-fense    FENSE of everything decoded in <run>/style_prior_clotho_<VARIANT>/
+            (SPLIT=val: in ..._val/). Decodes nothing.
 USAGE
 }
 
@@ -66,6 +86,9 @@ case $job in
     clotho-prepare) time=01:00:00 ;;
     clotho-lm) time=00:30:00 ;;
     clotho-decode) time=04:00:00 ;;
+    clotho-tune) time=08:00:00 ;;
+    clotho-confirm) time=03:00:00 ;;
+    clotho-fense) time=01:00:00 ;;
     *) echo "unknown job: $job" >&2; usage >&2; exit 1 ;;
 esac
 
@@ -118,29 +141,57 @@ case $job in
         export BASE_LM=${BASE_LM:-gpt2} LM_EPOCHS=${LM_EPOCHS:-3}
         [[ $LM_EPOCHS =~ ^[1-9][0-9]*$ ]] || { echo "LM_EPOCHS must be a whole number of 1 or more (got $LM_EPOCHS)" >&2; exit 1; }
         SHOWN="STAGE|RUN_DIR|STYLE_DIR|CLOTHO_DIR|CLOTHO_DATA|BASE_LM|LM_EPOCHS" ;;
-    clotho-decode)
+    clotho-decode|clotho-tune|clotho-confirm|clotho-fense)
         stage=decode
         VARIANT=${VARIANT:?set VARIANT to first10 or windows: the features to decode}
         case $VARIANT in first10|windows) ;; *) echo "VARIANT is first10 or windows (got $VARIANT)" >&2; exit 1 ;; esac
-        SPLIT=${SPLIT:-test}
         export DATASET=clotho DATASET_FEAT_DIR=${CLOTHO_FEAT_ROOT}_$VARIANT
         export HOME_CHECK=${HOME_CHECK:-val:data/paper_split/val.csv:val}
-        case $SPLIT in
-            val)    # plain decoding only: this is where the features to use are picked
-                export EVAL_SETS="validation:$CLOTHO_DATA/val.csv:val" DECODE_OUT=$RUN_DIR/style_prior_clotho_${VARIANT}_val
-                TARGETS='' PRIORS='' EOS_BIAS='' plain_only=1 ;;
-            test)
-                export EVAL_SETS="evaluation:$CLOTHO_DATA/test.csv:test" DECODE_OUT=$RUN_DIR/style_prior_clotho_$VARIANT BY_STYLE=1
-                TARGETS=${TARGETS:-clotho long} PRIORS=${PRIORS:-lm} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4} ;;
-            *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
+        on_val() { export EVAL_SETS="validation:$CLOTHO_DATA/val.csv:val" DECODE_OUT=$RUN_DIR/style_prior_clotho_${VARIANT}_val; }
+        on_test() { export EVAL_SETS="evaluation:$CLOTHO_DATA/test.csv:test" DECODE_OUT=$RUN_DIR/style_prior_clotho_$VARIANT; }
+        unset BY_STYLE
+        case $job in
+            clotho-tune)    # the grid the setting is picked from, on validation
+                SPLIT=val; on_val
+                TARGETS=${TARGETS:-clotho} PRIORS=${PRIORS:-none lm} A=${A:-0.3 0.6} B=${B:-0.3 0.6 0.9 1.2}
+                PUSH=${PUSH-0 -1 -2} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4} ;;
+            clotho-confirm) # the picks, on evaluation
+                stage=confirm SPLIT=test; on_test; export BY_STYLE=1
+                export TUNED=${TUNED:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/clotho_tuned_$VARIANT.json}
+                [ -f "$TUNED" ] || [ "${DRY_RUN:-0}" = 1 ] || {
+                    echo "no $TUNED: pick the settings first (python -m style_prior.tune <validation results of every run> --output $TUNED)" >&2; exit 1; }
+                EOS_BIAS=${EOS_BIAS--1 -2 -3 -4} ;;
+            clotho-fense)
+                stage=fense SPLIT=${SPLIT:-test}
+                case $SPLIT in val) on_val ;; test) on_test ;; *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;; esac ;;
+            *)
+                SPLIT=${SPLIT:-test}
+                case $SPLIT in
+                    val)    # plain decoding only: this is where the features to use are picked
+                        on_val; TARGETS='' PRIORS='' EOS_BIAS='' plain_only=1 ;;
+                    test)
+                        on_test; export BY_STYLE=1
+                        TARGETS=${TARGETS:-clotho long} PRIORS=${PRIORS:-lm} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4} ;;
+                    *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
+                esac ;;
         esac
         for f in "$CLOTHO_DATA/$SPLIT.csv" "$DATASET_FEAT_DIR/clotho_$SPLIT.hdf5"; do
             [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run clotho-prepare first" >&2; exit 1; }
         done
-        SHOWN+="|DATASET|DATASET_FEAT_DIR|HOME_CHECK|DECODE_OUT|BY_STYLE" ;;
+        SHOWN+="|DATASET|DATASET_FEAT_DIR|HOME_CHECK|DECODE_OUT|BY_STYLE"
+        if [ "$stage" != decode ]; then
+            export FENSE_DIR=${FENSE_DIR:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/fense}
+            SHOWN+="|FENSE_DIR|TUNED"
+            [ -d "$DECODE_OUT" ] || [ "$stage" = confirm ] || [ "${DRY_RUN:-0}" = 1 ] || {
+                echo "no $DECODE_OUT: nothing is decoded there yet" >&2; exit 1; }
+        fi ;;
 esac
-# Like FEAT_DIR, these are not taken from the shell: only clotho-decode sets them.
-[ "$job" = clotho-decode ] || unset DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE
+# Like FEAT_DIR, these are not taken from the shell: only the clotho jobs above set them.
+case $job in
+    clotho-decode|clotho-tune|clotho-confirm|clotho-fense) ;;
+    *) unset DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE ;;
+esac
+[ "$stage" = confirm ] || unset TUNED
 export STAGE=$stage RUN_DIR SCRATCH_RECAP
 export EVAL_SETS="${EVAL_SETS:-val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test}"
 if [ "$job" = lms ]; then
@@ -150,15 +201,21 @@ if [ "$job" = lms ]; then
 elif [ "$stage" = decode ]; then
     export TARGETS="${TARGETS-short long}" PRIORS="${PRIORS-none zero lm}" PRIOR_LM=${PRIOR_LM:-all} \
            A="${A:-0.3}" B="${B:-0.3 0.6}" ALPHA=${ALPHA:-0.1} EOS_BIAS="${EOS_BIAS--2 -1 1 2}" \
-           SKIP_SPICE=${SKIP_SPICE:-1}
+           PUSH="${PUSH:-0}" SKIP_SPICE=${SKIP_SPICE:-1}
     for prior in $PRIORS; do
         case $prior in none|zero|lm) ;; *) echo "PRIORS are none, zero and lm (got $prior)" >&2; exit 1 ;; esac
     done
     # shellcheck disable=SC2086
     { check_numbers A "$NUMBER" $A; check_numbers B "$NUMBER" $B; check_numbers ALPHA "$NUMBER" $ALPHA
-      check_numbers EOS_BIAS "^-?${NUMBER:1}" $EOS_BIAS; }
+      check_numbers EOS_BIAS "^-?${NUMBER:1}" $EOS_BIAS; check_numbers PUSH "^-?${NUMBER:1}" $PUSH; }
     [ -n "$TARGETS" ] || [ "$plain_only" = 1 ] || { echo "TARGETS is empty: name at least one language model" >&2; exit 1; }
-    SHOWN+="|TARGETS|PRIORS|PRIOR_LM|A|B|ALPHA|EOS_BIAS|SKIP_SPICE"
+    SHOWN+="|TARGETS|PRIORS|PRIOR_LM|A|B|ALPHA|EOS_BIAS|PUSH|SKIP_SPICE"
+elif [ "$stage" = confirm ]; then
+    # The settings come from TUNED; the rest is what the grid on evaluation was decoded with.
+    export PRIOR_LM=${PRIOR_LM:-all} ALPHA=${ALPHA:-0.1} EOS_BIAS="${EOS_BIAS--1 -2 -3 -4}" SKIP_SPICE=${SKIP_SPICE:-1}
+    # shellcheck disable=SC2086
+    { check_numbers ALPHA "$NUMBER" $ALPHA; check_numbers EOS_BIAS "^-?${NUMBER:1}" $EOS_BIAS; }
+    SHOWN+="|PRIOR_LM|ALPHA|EOS_BIAS|SKIP_SPICE"
 fi
 
 mkdir -p logs

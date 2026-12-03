@@ -166,6 +166,38 @@ def test_eos_bias_moves_only_the_chance_of_ending():
     assert (up[1] / up[0]).item() == pytest.approx(0.6 * math.e, abs=1e-4)
 
 
+def test_a_push_in_the_fusion_moves_only_the_chance_of_ending():
+    """The same knob as the length control, on the fused scores: the odds of
+    ending change by exp(push), and the other tokens keep their ratios."""
+    cap = logp(.4, .3, .2, .1)
+    prior, target = Fixed(logp(.4, .3, .2, .1)), Fixed(logp(.1, .2, .3, .4))
+
+    def fused(push):
+        processor = PriorSwapLogitsProcessor(EOS, target=target, prior=prior, a=0.5, b=0.8, alpha=0.05, eos_bias=push)
+        return torch.exp(processor(IDS, cap.clone()))[0]
+
+    none, longer, shorter = fused(0.0), fused(-1.5), fused(1.5)
+    assert longer[EOS] < none[EOS] < shorter[EOS]
+    for pushed, push in ((longer, -1.5), (shorter, 1.5)):
+        assert pushed.sum().item() == pytest.approx(1.0, abs=1e-5)
+        assert (pushed[1:] / pushed[1:].sum()).tolist() == pytest.approx((none[1:] / none[1:].sum()).tolist(), abs=1e-5)
+        odds = lambda x: (x[EOS] / (1 - x[EOS])).item()
+        assert odds(pushed) == pytest.approx(odds(none) * math.exp(push), rel=1e-4)
+
+
+def test_a_push_cannot_end_a_caption_where_the_captioner_would_not():
+    cap = logp(.01, .59, .40)                               # ending (token 0) is under the limit
+    target = Fixed(logp(.98, .01, .01))
+    out = PriorSwapLogitsProcessor(EOS, target=target, b=1.0, alpha=0.1, eos_bias=50.0)(IDS, cap.clone())
+    assert out[0, EOS].item() == NEG_INF
+
+
+def test_a_push_goes_with_a_language_model():
+    with pytest.raises(ValueError, match="EosBiasLogitsProcessor"):
+        PriorSwapLogitsProcessor(EOS, eos_bias=-1.0)
+    assert PriorSwapLogitsProcessor(EOS, target=Fixed(logp(.5, .5)), b=0.3).eos_bias == 0.0
+
+
 # ---------- real beams and filler beams ----------
 
 def kinds(out, eos):

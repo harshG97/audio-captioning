@@ -14,6 +14,9 @@ length (read off a straight line between the two nearest control points). Above
 zero: the style LM does something length alone does not. It is left empty
 where the setting's length is outside what the control covered.
 
+A fusion row with "push" is the language models together with a length push
+(decode --push); its "vs length" is read the same way.
+
 "allowed tokens only" is the second control: the fusion's limit on which
 tokens can be chosen, with no language model. A fusion row should be read
 against it as well, since the limit alone changes what beam search returns.
@@ -30,7 +33,19 @@ from pathlib import Path
 from typing import Optional
 
 NUMBER = r"-?\d+(?:\.\d+)?(?:e-?\d+)?"
+FUSION_STEM = rf"a{NUMBER}_b{NUMBER}(?:_eos{NUMBER})?"      # decode.fusion_stem
 PRIOR_ORDER = ("none", "zero", "lm")
+
+
+def fmt(x: float) -> str:
+    """A number as it appears in file names: 0.3 -> '0.3', 1.0 -> '1', -2.0 -> '-2'."""
+    return f"{x:g}"
+
+
+def fusion_stem(a: float, b: float, push: float = 0.0) -> str:
+    """The name of one fusion setting in its files. Without a length push it
+    is the name the pilot's results already have."""
+    return f"a{fmt(a)}_b{fmt(b)}" + (f"_eos{fmt(push)}" if push else "")
 
 
 def load(path: Path) -> dict:
@@ -98,13 +113,21 @@ def settings(run: Path, out: Path) -> list[tuple[str, str, Path, str]]:
     for lm_dir in sorted(d for d in out.iterdir() if d.is_dir() and d.name not in ("base", "length", "mask")):
         for prior_dir in sorted((d for d in lm_dir.iterdir() if d.is_dir()),
                                 key=lambda d: (PRIOR_ORDER.index(d.name) if d.name in PRIOR_ORDER else 9, d.name)):
-            for stem in stems(prior_dir, rf"a{NUMBER}_b{NUMBER}"):
-                a, b = re.findall(NUMBER, stem)
-                found.append(("fusion", f"{lm_dir.name} LM, prior {prior_dir.name}, a={a} b={b}", prior_dir, stem))
+            for stem in stems(prior_dir, FUSION_STEM):
+                a, b, *push = re.findall(NUMBER, stem)
+                label = f"{lm_dir.name} LM, prior {prior_dir.name}, a={a} b={b}" + (f" push={push[0]}" if push else "")
+                found.append(("fusion", label, prior_dir, stem))
     if (run / "decode").is_dir():
         for stem in stems(run / "decode", rf"lp{NUMBER}"):
             found.append(("penalty", f"length penalty {stem[2:]} (decode job)", run / "decode", stem))
     return found
+
+
+def fusion_setting(folder: Path, stem: str) -> dict:
+    """What a fusion setting's folder and file name say it is: the target LM,
+    the prior, the two weights and the length push (0: none)."""
+    a, b, *push = (float(x) for x in re.findall(NUMBER, stem))
+    return {"target": folder.parent.name, "prior": folder.name, "a": a, "b": b, "push": push[0] if push else 0.0}
 
 
 def table(run_dir: str, output_dir: Optional[str] = None) -> str:

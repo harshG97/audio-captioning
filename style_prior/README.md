@@ -180,6 +180,76 @@ other checks stand in for the "plain decoding first" rule below:
 
 Only runs without retrieval and without sound labels are taken.
 
+## Tuning and confirming
+
+Stage 1 on Clotho used weights fixed beforehand. This part tunes them, and
+tunes the baseline the same way, without letting the evaluation clips choose
+anything.
+
+```bash
+# once, where there is internet (the login node): the two FENSE models, about 0.7 GB
+python -m style_prior.fense --download --models_dir ~/scratch/recap/style_prior/fense
+
+# per run: the tuning grid on the validation clips
+RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-tune
+
+# once, when every run has finished: the pick (no job; it reads the score files)
+python -m style_prior.tune <run 1>/style_prior_clotho_first10_val <run 2>/style_prior_clotho_first10_val \
+    --output ~/scratch/recap/style_prior/clotho_tuned_first10.json
+
+# per run: the picks on the evaluation clips, and the tables
+RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-confirm
+
+# any time: FENSE of what a results folder already holds (SPLIT=val for the validation results)
+RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-fense
+```
+
+**The grid** (`clotho-tune`): the Clotho LM as target; nothing subtracted
+(prior `none`) or the `all` LM subtracted with a = 0.3 or 0.6; b = 0.3, 0.6,
+0.9, 1.2; and each of those with a length push of 0, -1 or -2. The length
+push (`PUSH`, `decode --push`) is the length control's knob inside the fusion:
+a constant added to the fused score of ending the caption. The length control
+itself is decoded from -1 to -4. The job writes into the folder that already
+holds plain decoding of validation and decodes only what is missing, so a
+grid can be widened later (`B="1.5 1.8"`).
+
+**The pick** (`tune.py`): the setting with the highest validation CIDEr,
+averaged over the runs. It also names the best setting without a push, the
+best without a prior, the setting stage 1 fixed, and the best point of the
+length control, plain decoding included. It says so when a pick sits on the
+edge of the grid. The picks go to one file, and that file is not replaced by
+other picks unless `--force` is given: once evaluation has been decoded with
+a pick, choosing again is not choosing on validation.
+
+**The confirming job** decodes only the picked settings on evaluation, then
+prints the summary, the by-style table, FENSE, and `confirm.txt`: every pick
+against plain decoding and the length control at the same caption length, and
+the tuned fusion against each thing it has to beat, clip by clip:
+
+| against | what it answers |
+|---|---|
+| the tuned length control | the rule: is this more than a well-chosen caption length? |
+| the pick without a prior | is anything gained by subtracting the prior? Without it this is plain LM fusion |
+| the pick without a length push | does the push add to the language models? |
+| the setting fixed before tuning | did tuning change anything? |
+
+It ends with the rule applied to that run. The rule asks for the same on
+every seed.
+
+**FENSE** (`fense.py`) is the sentence-embedding similarity of a caption to
+its references, cut to a tenth where a classifier finds the caption broken.
+CIDEr rewards the target dataset's wording as such; FENSE does not, so it
+says whether a CIDEr gain is also a gain in what the captions say. The script
+is a port of the reference code to plain `transformers`: installing
+`aac-metrics` would downgrade numpy and add a second CLAP to the environment
+the captioner was trained in. The models are the reference ones (the error
+detector's checkpoint is checked by its SHA-256, and every weight has to
+load), the sentence model's own files decide the pooling, captions and
+references go through the PTB tokenizer first as `aac-metrics` does, and a
+self-check runs before anything is scored. The numbers have not been compared
+with the reference package on the same captions; do that before quoting FENSE
+against other papers.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -221,8 +291,10 @@ Only runs without retrieval and without sound labels are taken.
   `zero` prior keeps the full prompt and drops only the audio.
 * The extra models are run without caching, so a fusion setting takes several
   times as long as plain decoding.
-* The weights are fixed per run. Weights that adapt per step, and scoring with
-  FENSE next to CIDEr, belong to the next phase, as does a second dataset.
+* The weights are fixed per run. Weights that adapt per step belong to a
+  later phase.
+* FENSE here is a port, not the reference package (see "Tuning and
+  confirming").
 
 ## Files
 
@@ -237,6 +309,9 @@ Only runs without retrieval and without sound labels are taken.
 | `decode.py` | decode a run over the grid, verify, score |
 | `summarize.py` | the table |
 | `by_style.py` | the same results by the style of each clip's references, with intervals |
+| `tune.py` | pick the fusion setting, and the length control's best point, on validation |
+| `confirm.py` | the picks on the evaluation set against what they have to beat, and the rule |
+| `fense.py` | FENSE of decoded captions, with the same intervals |
 | `clotho_captions.py` | Clotho's caption files, one row per caption, in the captioner's form |
 | `clotho_features.py` | BEATs features of long clips, checked against the run's own features |
 | `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |

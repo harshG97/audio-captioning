@@ -275,6 +275,7 @@ def test_the_mask_control_is_decoded_only_with_a_fusion(world, style_lms, tmp_pa
     (["--target_lm", "x", "--prior"], "--prior needs at least one"),
     (["--target_lm", "x", "--alpha", "0"], "--alpha"),
     (["--target_lm", "x", "--b", "-1"], "0 or more"),
+    (["--target_lm", "x", "--push"], "--push needs at least one value"),
     (["--sets", "val:only_two_parts"], "name:csv:split"),
 ])
 def test_bad_arguments(world, tmp_path, clean_env, extra, message):
@@ -287,6 +288,75 @@ def test_missing_input_file_is_named(world, tmp_path, clean_env):
     run = copy_run(world, tmp_path)
     with pytest.raises(SystemExit, match="missing .*nowhere.csv"):
         decode.main(["--run", str(run), "--sets", "val:nowhere.csv:val", "--no_score", "--device", "cpu"])
+
+
+# ---------- the length push inside the fusion ----------
+
+@pytest.fixture(scope="module")
+def pushed(world, style_lms, tmp_path_factory):
+    run = tmp_path_factory.mktemp("pushed") / "run"
+    shutil.copytree(world["run"], run)
+    run_decode(run, world, "--target_lm", style_lms["long"], "--prior", "none", "lm", "--prior_lm", style_lms["all"],
+               "--a", "0.3", "--b", "0.5", "--push", "-4", "0", "4")
+    return run
+
+
+def test_a_push_gets_its_own_files_and_no_push_keeps_the_old_names(pushed):
+    out = pushed / "style_prior" / "long"
+    for prior, a in (("none", "0"), ("lm", "0.3")):
+        assert files(out / prior) == ["lms.json"] + [f"preds_{name}_a{a}_b0.5{push}.json"
+                                                     for name in ("test", "val") for push in ("", "_eos-4", "_eos4")]
+
+
+def test_a_push_moves_caption_length_with_the_language_models_in_place(pushed):
+    def words(prior, stem):
+        folder = pushed / "style_prior" / "long" / prior
+        return sum(len(c.split()) for name in ("val", "test")
+                   for c in predictions(folder / f"preds_{name}_{stem}.json").values())
+    for prior, a in (("none", "0"), ("lm", "0.3")):
+        shorter, none, longer = (words(prior, f"a{a}_b0.5{push}") for push in ("_eos4", "", "_eos-4"))
+        assert shorter <= none <= longer and shorter < longer
+
+
+def test_the_push_reaches_the_fusion_and_nothing_else(world, style_lms, tmp_path, clean_env, monkeypatch, capsys):
+    from style_prior import fusion
+    made = []
+
+    class Recording(fusion.PriorSwapLogitsProcessor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(decode, "PriorSwapLogitsProcessor", Recording)
+    run = copy_run(world, tmp_path)
+    run_decode(run, world, "--sets", world["sets"][0], "--target_lm", style_lms["short"], "--prior", "none",
+               "--b", "0.4", "0.7", "--push", "-2", "0", "-1", "--eos_bias", "-3")
+    # Without a push first, over every pair of weights; then the weaker push, then the stronger.
+    assert [(p.b, p.eos_bias) for p in made[::3]] == [(0.4, 0.0), (0.7, 0.0), (0.4, -1.0), (0.7, -1.0),
+                                                      (0.4, -2.0), (0.7, -2.0)]
+    out = capsys.readouterr().out
+    assert "=== short / prior none / a=0 b=0.4 / val" in out and "=== short / prior none / a=0 b=0.7 push=-2 / val" in out
+    # The length control and the limit alone are what they were: no language model, no push of this kind.
+    assert files(run / "style_prior" / "length") == ["preds_val_eos-3.json"]
+    assert files(run / "style_prior" / "mask") == ["preds_val_alpha0.1.json"]
+
+
+def test_a_second_pass_adds_a_push_to_results_made_without_one(pushed, world, style_lms, capsys):
+    before = {p: p.stat().st_mtime_ns for p in (pushed / "style_prior").rglob("*.json")}
+    run_decode(pushed, world, "--target_lm", style_lms["long"], "--prior", "none", "--b", "0.5", "--push", "0", "-1")
+    out = capsys.readouterr().out
+    assert "=== skip long / prior none / a=0 b=0.5 / val (done)" in out
+    assert out.count("clips in") == 2                                   # the new push on val and test
+    assert all(p.stat().st_mtime_ns == t for p, t in before.items())
+
+
+@pytest.mark.parametrize("a, b, push, stem", [(0.3, 0.6, 0.0, "a0.3_b0.6"), (0.0, 1.2, -1.0, "a0_b1.2_eos-1"),
+                                              (0.6, 0.9, 0.5, "a0.6_b0.9_eos0.5")])
+def test_fusion_stem(a, b, push, stem):
+    from style_prior.summarize import FUSION_STEM
+    import re
+    assert decode.fusion_stem(a, b, push) == stem
+    assert re.fullmatch(FUSION_STEM, stem)                              # the table finds what decode writes
 
 
 @pytest.mark.parametrize("prior, a, b, pairs", [

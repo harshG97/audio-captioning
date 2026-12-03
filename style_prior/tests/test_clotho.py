@@ -710,3 +710,88 @@ def test_the_decode_stage_of_the_job_script_on_another_dataset(world, style_lms,
     assert "targets: none  priors: none" in result.stdout and "no target LM given" in result.stdout
     assert sorted(p.name for p in plain.iterdir()) == ["base", "home_check.json", "inputs.txt", "summary.txt"]
     assert (plain / "summary.txt").read_text().splitlines()[3].startswith("plain decoding")
+
+
+@pytest.mark.skipif(shutil.which("java") is None, reason="scoring needs Java")
+def test_tuning_on_validation_then_confirming_on_evaluation_through_the_job_script(world, style_lms, clotho, tmp_path):
+    """Stage 2 end to end on the tiny run, as submit.sh sets the jobs up: the
+    grid on validation, the pick, then the confirming job on evaluation. The
+    FENSE models are not there (and the hub is switched off), so the job has
+    to finish its CIDEr tables and still end as failed."""
+    from style_prior import tune
+    repo = Path(__file__).resolve().parent.parent.parent
+    run = copy_run(world, tmp_path)
+    # Validation clips of the other dataset: the evaluation clips under other names, other features.
+    val_csv = clotho["csv"].with_name("val.csv")
+    frame = pd.read_csv(clotho["csv"])
+    frame["file_name"] = "v_" + frame["file_name"]
+    frame.to_csv(val_csv, index=False)
+    rng = np.random.default_rng(6)
+    with h5py.File(clotho["feats"] / "clotho_val.hdf5", "w") as f:
+        for name in dict.fromkeys(frame["file_name"]):
+            f.create_dataset(Path(name).stem, data=(3 * rng.standard_normal((2 * ENC_LEN, HIDDEN))).astype(np.float32))
+    base = dict(os.environ, RUN_DIR=str(run), SCRATCH_RECAP=str(world["scratch"]),
+                STYLE_DIR=str(world["scratch"] / "style_prior"), DATASET="clotho",
+                DATASET_FEAT_DIR=str(clotho["feats"]), HOME_CHECK=world["sets"][0], PRIOR_LM="all",
+                SKIP_CONDA="1", ALLOW_CPU="1", HF_HOME=str(tmp_path / "hf"), HF_HUB_OFFLINE="1",
+                FENSE_DIR=str(tmp_path / "no_fense_models"))
+    for name in ("DRY_RUN", "SLURM_JOB_ID", "BY_STYLE", "DECODE_OUT", "TARGETS", "PRIORS", "EOS_BIAS", "ALPHA", "A", "B",
+                 "PUSH", "TUNED", "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV"):
+        base.pop(name, None)
+    script = ["bash", str(repo / "style_prior" / "phoenix_style_prior.sbatch")]
+
+    # 1. The grid on validation.
+    val_out = run / "style_prior_clotho_windows_val"
+    result = subprocess.run(script, env=dict(base, STAGE="decode", DECODE_OUT=str(val_out), TARGETS="long",
+                                             EVAL_SETS=f"validation:{val_csv}:val", PRIORS="none lm", A="0.3",
+                                             B="0.5 2", PUSH="0 -3", EOS_BIAS="-3"),
+                            cwd=repo, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert "push: 0 -3" in result.stdout
+    labels = [line.split("|")[0].strip() for line in (val_out / "summary.txt").read_text().splitlines()[3:]]
+    assert labels == ["plain decoding", "length control, eos -3", "allowed tokens only, alpha=0.1",
+                      "long LM, prior none, a=0 b=0.5", "long LM, prior none, a=0 b=0.5 push=-3",
+                      "long LM, prior none, a=0 b=2", "long LM, prior none, a=0 b=2 push=-3",
+                      "long LM, prior lm, a=0.3 b=0.5", "long LM, prior lm, a=0.3 b=0.5 push=-3",
+                      "long LM, prior lm, a=0.3 b=2", "long LM, prior lm, a=0.3 b=2 push=-3"]
+
+    # 2. The pick.
+    tuned = tmp_path / "tuned.json"
+    tune.main([str(val_out), "--output", str(tuned), "--untuned", "lm:0.3:0.5"])
+    record = json.loads(tuned.read_text())
+    picked = {(f["prior"], f["a"], f["b"], f["push"]) for f in record["picks"].values()}
+    # On three clips of noise the length control's best point is whatever it is. Make it one the
+    # confirming job is not told to decode, so the job has to take it from the picks.
+    record["length"]["eos_bias"] = -3.0
+    tuned.write_text(json.dumps(record))
+
+    # 3. The picks on evaluation: nothing else of the grid is decoded there.
+    out = run / "style_prior_clotho_windows"
+    confirm_env = dict(base, STAGE="confirm", DECODE_OUT=str(out), EVAL_SETS=f"evaluation:{clotho['csv']}:test",
+                       TUNED=str(tuned), EOS_BIAS="-1", BY_STYLE="1")
+    result = subprocess.run(script, env=confirm_env, cwd=repo, capture_output=True, text=True)
+    assert result.stdout.count("=== picked: long LM") == len(picked)
+    fused = sorted(str(p.relative_to(out)) for p in (out / "long").rglob("preds_evaluation_*.json"))
+    assert fused == sorted(f"long/{prior}/preds_evaluation_{decode.fusion_stem(a, b, push)}.json"
+                           for prior, a, b, push in picked)
+    # The length control: what the job was told, and the tuned point whatever it was told.
+    assert sorted(p.name for p in (out / "length").glob("preds_*.json")) == [
+        "preds_evaluation_eos-1.json", "preds_evaluation_eos-3.json"]
+    text = (out / "confirm.txt").read_text()
+    assert "<- tuned length control" in [l[l.index("<-"):] for l in text.splitlines() if l.startswith("length control, eos -3")]
+    assert "<- tuned" in text and "CIDEr of the tuned fusion, minus" in text and "the rule on this run" in text
+    assert "FENSE: not scored for every setting here" in text
+    assert (out / "summary.txt").is_file() and (out / "by_style.txt").is_file()
+    # FENSE could not run: the job says so and does not pass for a finished one.
+    assert result.returncode == 1 and "could not be downloaded here" in result.stderr
+    assert result.stdout.splitlines()[-1].startswith("=== done, but FENSE failed")
+
+    # A second pass decodes nothing.
+    again = subprocess.run(script, env=confirm_env, cwd=repo, capture_output=True, text=True)
+    assert "clips in" not in again.stdout and again.returncode == 1
+    assert (out / "confirm.txt").read_text() == text
+
+    # The FENSE stage alone stops the same way, with what to run.
+    alone = subprocess.run(script, env=dict(base, STAGE="fense", DECODE_OUT=str(out)), cwd=repo,
+                           capture_output=True, text=True)
+    assert alone.returncode != 0 and "python -m style_prior.fense --download --models_dir" in alone.stderr

@@ -18,6 +18,12 @@
 #               <run>/style_prior/ only. Settings already scored are
 #               skipped, so a resubmitted job continues where it stopped.
 #
+# STAGE=confirm decodes the settings picked on validation (TUNED, written by
+#               style_prior.tune) on the evaluation set, then prints the
+#               tables: summary, by style, FENSE, and the picks against what
+#               they have to beat (style_prior/confirm.py).
+# STAGE=fense   FENSE of everything decoded in the results folder. Decodes nothing.
+#
 # Another dataset (submit.sh clotho-decode): DATASET, DATASET_FEAT_DIR and
 # HOME_CHECK are handed to decode.py, the results go to DECODE_OUT, and
 # BY_STYLE=1 adds the table with intervals (style_prior/by_style.py).
@@ -42,7 +48,7 @@ CONDA_ENV=${CONDA_ENV:-audio}
 PROJ=${PROJ:-/storage/project/r-amadabhushi9-ext_em/hgupta312}
 SCRATCH_RECAP=${SCRATCH_RECAP:-$HOME/scratch/recap}
 STYLE_DIR=${STYLE_DIR:-$SCRATCH_RECAP/style_prior}
-STAGE=${STAGE:?set STAGE to lms or decode (style_prior/submit.sh sets it)}
+STAGE=${STAGE:?set STAGE to lms, decode, confirm or fense (style_prior/submit.sh sets it)}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to a finished run folder (style_prior/submit.sh sets it from RUN)}
 RUN_DIR=${RUN_DIR%/}
 # Space-separated name:csv:split triples, as in the training job.
@@ -57,11 +63,13 @@ A=${A:-0.3}                            # decode: weights of the prior
 B=${B:-0.3 0.6}                        # decode: weights of the target language model
 ALPHA=${ALPHA:-0.1}
 EOS_BIAS=${EOS_BIAS--2 -1 1 2}         # decode: the length control (EOS_BIAS= for none)
+PUSH=${PUSH:-0}                        # decode: the length push inside the fusion (0: none)
+FENSE_DIR=${FENSE_DIR:-$STYLE_DIR/fense}       # confirm, fense: the two FENSE models
 export HF_HOME=${HF_HOME:-$PROJ/.cache/huggingface}
 export SCRATCH_RECAP
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"      # the repo: the CSV paths are relative to it
 
-case $STAGE in lms|decode) ;; *) echo "STAGE must be lms or decode (got $STAGE)" >&2; exit 1 ;; esac
+case $STAGE in lms|decode|confirm|fense) ;; *) echo "STAGE must be lms, decode, confirm or fense (got $STAGE)" >&2; exit 1 ;; esac
 for f in model.safetensors config.json settings.txt; do
     [ -f "$RUN_DIR/$f" ] || { echo "$RUN_DIR has no $f: not a finished run" >&2; exit 1; }
 done
@@ -70,16 +78,29 @@ LM_ROOT=$STYLE_DIR/lms
 echo "stage: $STAGE"
 echo "run: $RUN_DIR"
 echo "style sets and language models: $STYLE_DIR"
-if [ "$STAGE" = lms ]; then
-    echo "language models: $LMS (from $BASE_LM, $LM_EPOCHS epochs)"
-else
-    echo "targets: ${TARGETS:-none}  priors: ${PRIORS:-none}  a: $A  b: $B  alpha: $ALPHA  eos bias: ${EOS_BIAS:-none}"
+RESULTS=${DECODE_OUT:-$RUN_DIR/style_prior}
+other_dataset() {
     [ "${DATASET:-audiocaps}" = audiocaps ] || echo "dataset: $DATASET  features: ${DATASET_FEAT_DIR:-}  results: ${DECODE_OUT:-}"
-    for name in $TARGETS $([[ " $PRIORS " == *" lm "* ]] && echo "$PRIOR_LM"); do
-        [ -f "$LM_ROOT/$name/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || {
-            echo "no language model $LM_ROOT/$name: run the lms stage first (style_prior/submit.sh lms)" >&2; exit 1; }
-    done
-fi
+}
+need_lm() {
+    [ -f "$LM_ROOT/$1/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || {
+        echo "no language model $LM_ROOT/$1: run the lms stage first (style_prior/submit.sh lms)" >&2; exit 1; }
+}
+case $STAGE in
+    lms)
+        echo "language models: $LMS (from $BASE_LM, $LM_EPOCHS epochs)" ;;
+    decode)
+        echo "targets: ${TARGETS:-none}  priors: ${PRIORS:-none}  a: $A  b: $B  alpha: $ALPHA  eos bias: ${EOS_BIAS:-none}$([ "$PUSH" = 0 ] || echo "  push: $PUSH")"
+        other_dataset
+        for name in $TARGETS $([[ " $PRIORS " == *" lm "* ]] && echo "$PRIOR_LM"); do need_lm "$name"; done ;;
+    confirm)
+        TUNED=${TUNED:?set TUNED to the picks written by style_prior.tune (style_prior/submit.sh clotho-confirm sets it)}
+        echo "picks: $TUNED  alpha: $ALPHA  eos bias: ${EOS_BIAS:-none}  FENSE models: $FENSE_DIR"
+        other_dataset
+        [ -f "$TUNED" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $TUNED: pick the settings first (python -m style_prior.tune)" >&2; exit 1; } ;;
+    fense)
+        echo "FENSE of the results in: $RESULTS  models: $FENSE_DIR" ;;
+esac
 if [ "${DRY_RUN:-0}" = 1 ]; then exit 0; fi
 
 # ---------- environment ----------
@@ -154,13 +175,17 @@ if [ "$STAGE" = lms ]; then
     exit 0
 fi
 
-# ---------- decode ----------
-target_dirs=()
-for name in $TARGETS; do target_dirs+=("$LM_ROOT/$name"); done
-PRIOR_ARGS=()
-[[ " $PRIORS " == *" lm "* ]] && PRIOR_ARGS=(--prior_lm "$LM_ROOT/$PRIOR_LM")
+OUT_ARGS=()
+[ -z "${DECODE_OUT:-}" ] || OUT_ARGS=(--output_dir "$DECODE_OUT")
+
+if [ "$STAGE" = fense ]; then
+    python -m style_prior.fense "$RUN_DIR" "${OUT_ARGS[@]}" --models_dir "$FENSE_DIR"
+    echo "=== all done  $(date)"
+    exit 0
+fi
+
+# ---------- decode, confirm ----------
 BIAS_ARGS=()
-[ -z "$EOS_BIAS" ] || BIAS_ARGS=(--eos_bias $EOS_BIAS)
 SPICE_ARGS=()
 [ "${SKIP_SPICE:-1}" = 1 ] || SPICE_ARGS=(--spice)
 DATASET_ARGS=()
@@ -168,16 +193,55 @@ if [ "${DATASET:-audiocaps}" != audiocaps ]; then
     DATASET_ARGS=(--dataset "$DATASET" --dataset_feat_dir "${DATASET_FEAT_DIR:?set DATASET_FEAT_DIR}"
                   --home_check "${HOME_CHECK:?set HOME_CHECK}")
 fi
-OUT_ARGS=()
-[ -z "${DECODE_OUT:-}" ] || OUT_ARGS=(--output_dir "$DECODE_OUT")
-# shellcheck disable=SC2086
-python -m style_prior.decode --run "$RUN_DIR" --sets $EVAL_SETS --scratch "$SCRATCH_RECAP" \
-    --target_lm "${target_dirs[@]}" --prior $PRIORS "${PRIOR_ARGS[@]}" --a $A --b $B --alpha "$ALPHA" \
-    "${BIAS_ARGS[@]}" "${SPICE_ARGS[@]}" "${OVERRIDES[@]}" "${DATASET_ARGS[@]}" "${OUT_ARGS[@]}"
+
+if [ "$STAGE" = confirm ]; then
+    # One decode call per picked setting: the picks are single points, not a grid.
+    picks=$(python -m style_prior.tune --show "$TUNED")
+    echo "$picks"
+    # The tuned length control has to be decoded here too, whatever EOS_BIAS says.
+    EOS_BIAS="$EOS_BIAS $(awk '$1 == "length" { print $2 }' <<< "$picks")"
+    # shellcheck disable=SC2206
+    BIAS_ARGS=(--eos_bias $EOS_BIAS)
+    while read -r kind target prior a b push; do
+        [ "$kind" = fusion ] || continue
+        need_lm "$target"
+        PRIOR_ARGS=()
+        if [ "$prior" = lm ]; then need_lm "$PRIOR_LM"; PRIOR_ARGS=(--prior_lm "$LM_ROOT/$PRIOR_LM"); fi
+        echo "=== picked: $target LM, prior $prior, a=$a b=$b push=$push  $(date +%T)"
+        # shellcheck disable=SC2086
+        python -m style_prior.decode --run "$RUN_DIR" --sets $EVAL_SETS --scratch "$SCRATCH_RECAP" \
+            --target_lm "$LM_ROOT/$target" --prior "$prior" "${PRIOR_ARGS[@]}" --a "$a" --b "$b" --push "$push" \
+            --alpha "$ALPHA" "${BIAS_ARGS[@]}" "${SPICE_ARGS[@]}" "${OVERRIDES[@]}" "${DATASET_ARGS[@]}" \
+            "${OUT_ARGS[@]}" < /dev/null
+    done <<< "$picks"
+else
+    target_dirs=()
+    for name in $TARGETS; do target_dirs+=("$LM_ROOT/$name"); done
+    PRIOR_ARGS=()
+    [[ " $PRIORS " == *" lm "* ]] && PRIOR_ARGS=(--prior_lm "$LM_ROOT/$PRIOR_LM")
+    # shellcheck disable=SC2206
+    [ -z "$EOS_BIAS" ] || BIAS_ARGS=(--eos_bias $EOS_BIAS)
+    # shellcheck disable=SC2086
+    python -m style_prior.decode --run "$RUN_DIR" --sets $EVAL_SETS --scratch "$SCRATCH_RECAP" \
+        --target_lm "${target_dirs[@]}" --prior $PRIORS "${PRIOR_ARGS[@]}" --a $A --b $B --push $PUSH --alpha "$ALPHA" \
+        "${BIAS_ARGS[@]}" "${SPICE_ARGS[@]}" "${OVERRIDES[@]}" "${DATASET_ARGS[@]}" "${OUT_ARGS[@]}"
+fi
 echo "=== summary  $(date +%T)"
 python -m style_prior.summarize "$RUN_DIR" "${OUT_ARGS[@]}"
 if [ "${BY_STYLE:-0}" = 1 ]; then
     echo "=== by reference style, with intervals  $(date +%T)"
     python -m style_prior.by_style "$RUN_DIR" "${OUT_ARGS[@]}"
+fi
+if [ "$STAGE" = confirm ]; then
+    # FENSE needs two models from the internet. Without them the CIDEr tables below still stand.
+    echo "=== FENSE  $(date +%T)"
+    fense_failed=0
+    python -m style_prior.fense "$RUN_DIR" "${OUT_ARGS[@]}" --models_dir "$FENSE_DIR" || fense_failed=1
+    echo "=== the picks against what they have to beat  $(date +%T)"
+    python -m style_prior.confirm "$RESULTS" --tuned "$TUNED"
+    if [ "$fense_failed" = 1 ]; then
+        echo "=== done, but FENSE failed (see above): the last table has CIDEr only. Fix it and run clotho-fense, then this job again; nothing is decoded twice.  $(date)"
+        exit 1
+    fi
 fi
 echo "=== all done  $(date)"

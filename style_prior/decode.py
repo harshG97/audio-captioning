@@ -16,7 +16,8 @@ Order of work, each step skipped when its result is already there:
   2. length    the pure length control (--eos_bias), no language model.
   3. mask      the fusion's limit on which tokens can be chosen (--alpha), on
                its own, no language model. Decoded whenever a fusion is.
-  4. fusion    every target LM x prior x a x b.
+  4. fusion    every target LM x prior x a x b x length push (--push; 0 is
+               no push, and the only value unless others are given).
 
 Another dataset (--dataset clotho): the run's captioner on clips of a dataset
 it was not trained on. There are no captions of the run's own to compare
@@ -32,7 +33,7 @@ Writes only into <run>/style_prior/ (or --output_dir):
     base/preds_<set>.json, metrics_<set>.json
     length/preds_<set>_eos<bias>.json, metrics_...
     mask/preds_<set>_alpha<alpha>.json, metrics_...
-    <target LM>/<prior>/lms.json, preds_<set>_a<a>_b<b>.json, metrics_...
+    <target LM>/<prior>/lms.json, preds_<set>_a<a>_b<b>[_eos<push>].json, metrics_...
 """
 from __future__ import annotations
 
@@ -62,6 +63,7 @@ from style_prior.fusion import (EosBiasLogitsProcessor, LMScorer, PlausibleOnlyL
                                 PriorSwapLogitsProcessor, WithProcessor, ZeroAudioScorer)
 from style_prior.lm_format import check_compatible, lm_prefix_ids, load_tokenizer, read_info, run_start_id
 from style_prior.lm_utils import load_style_lm
+from style_prior.summarize import fmt, fusion_stem
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -77,11 +79,6 @@ PRIORS = ("none", "zero", "lm")
 
 # make_processor(feature shape, position of the first generated token) -> a logits processor
 ProcessorFactory = Callable[[tuple, int], object]
-
-
-def fmt(x: float) -> str:
-    """A number as it appears in file names: 0.3 -> '0.3', 1.0 -> '1', -2.0 -> '-2'."""
-    return f"{x:g}"
 
 
 def evaluation_start_id(model, tokenizer) -> int:
@@ -349,6 +346,9 @@ def main(argv=None) -> None:
                         "of its top token's probability")
     p.add_argument("--eos_bias", type=float, nargs="*", default=[],
                    help="Length control: values added to the log-probability of ending the caption")
+    p.add_argument("--push", type=float, nargs="*", default=[0.0],
+                   help="Length push inside the fusion: values added to the fused score of ending the "
+                        "caption, together with the language models (0: none)")
     p.add_argument("--output_dir", default=None, help="Default: <run>/style_prior")
     p.add_argument("--dataset", default=DATASET, choices=DATASETS,
                    help="The dataset of --sets. Another one than the run's own needs --dataset_feat_dir, "
@@ -376,6 +376,9 @@ def main(argv=None) -> None:
         raise SystemExit("--prior lm needs --prior_lm")
     if args.target_lm and not args.b:
         raise SystemExit("--target_lm needs at least one --b")
+    pushes = sorted(set(args.push), key=lambda x: (x != 0, -x))      # no push first, then the weakest
+    if args.target_lm and not pushes:
+        raise SystemExit("--push needs at least one value (0 for no push)")
     names = [Path(d.rstrip("/")).name for d in args.target_lm]
     if args.target_lm and not priors:
         raise SystemExit("--prior needs at least one of: " + ", ".join(PRIORS))
@@ -522,8 +525,8 @@ def main(argv=None) -> None:
                 print(f"note: nothing to decode for {lm_name} / {prior} with a={args.a} b={args.b}")
                 continue
             guard_lms(folder, record)
-            for a, b in pairs:
-                def make(shape, start, a=a, b=b, prior=prior, target_lm=target_lm):
+            for push, (a, b) in ((push, pair) for push in pushes for pair in pairs):    # without a push first
+                def make(shape, start, a=a, b=b, push=push, prior=prior, target_lm=target_lm):
                     source = None
                     if prior == "zero":
                         source = ZeroAudioScorer(captioner.model, shape)
@@ -531,8 +534,10 @@ def main(argv=None) -> None:
                         source = LMScorer(prior_lm, prefix, start)
                     target = LMScorer(target_lm, prefix, start) if b > 0 else None
                     return PriorSwapLogitsProcessor(captioner.eos_id, target=target, prior=source, a=a, b=b,
-                                                    alpha=args.alpha)
-                run_config(folder, f"a{fmt(a)}_b{fmt(b)}", f"{lm_name} / prior {prior} / a={fmt(a)} b={fmt(b)}", make)
+                                                    alpha=args.alpha, eos_bias=push)
+                run_config(folder, fusion_stem(a, b, push),
+                           f"{lm_name} / prior {prior} / a={fmt(a)} b={fmt(b)}" + (f" push={fmt(push)}" if push else ""),
+                           make)
         del target_lm
     print(f"=== all done  {time.strftime('%c')}")
 

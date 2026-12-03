@@ -67,6 +67,26 @@ def test_table(run):
     assert row(text, "long LM, prior zero, a=0.3 b=0.3") == [["0.790", "-0.010", "8.50", "50%", "-0.015"], []]
 
 
+def test_a_fusion_with_a_length_push_is_a_row_of_its_own_read_against_the_length_control(run):
+    out = run / "style_prior"
+    put(out / "long" / "lm", "val", "a0.3_b0.6_eos-1", 0.86, 9.0)
+    put(out / "long" / "lm", "val", "a0.3_b0.6_eos-2", 0.84, 10.0)
+    put(out / "long" / "lm", "val", "a0.3_b1.2", 0.83, 8.0)
+    text = summarize.table(str(run))
+    labels = [l.split("|")[0].strip() for l in text.splitlines() if l.startswith("long LM, prior lm")]
+    assert labels == ["long LM, prior lm, a=0.3 b=0.6", "long LM, prior lm, a=0.3 b=0.6 push=-2",
+                      "long LM, prior lm, a=0.3 b=0.6 push=-1", "long LM, prior lm, a=0.3 b=1.2"]
+    # 0.86 at 9 words, where the length control gives 0.81.
+    assert row(text, "long LM, prior lm, a=0.3 b=0.6 push=-1")[0] == ["0.860", "+0.060", "9.00", "50%", "+0.050"]
+
+
+@pytest.mark.parametrize("stem, a, b, push", [("a0.3_b0.6", 0.3, 0.6, 0.0), ("a0_b1.2_eos-1", 0.0, 1.2, -1.0),
+                                              ("a0.6_b0.9_eos0.5", 0.6, 0.9, 0.5)])
+def test_fusion_setting_reads_folder_and_file_name(tmp_path, stem, a, b, push):
+    assert summarize.fusion_setting(tmp_path / "clotho" / "lm", stem) == {
+        "target": "clotho", "prior": "lm", "a": a, "b": b, "push": push}
+
+
 def test_length_penalty_results_of_the_decode_job_are_shown(run):
     put(run / "decode", "val", "lp0", 0.80, 8.0)
     put(run / "decode", "val", "lp1.5", 0.83, 9.0)

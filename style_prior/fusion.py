@@ -18,6 +18,12 @@ prior finds absurd, which is most of the vocabulary.
 
 With a = b = 0 the processor returns its input untouched.
 
+A length push can be added to the fusion (eos_bias): a constant added to the
+fused score of ending the caption, the same knob as the length control below
+but together with the language models. It is there because a target LM and a
+longer caption are two separate things, and a fusion tuned for one dataset
+may want both.
+
 Two controls with no language model sit next to it: the plausibility limit
 on its own (PlausibleOnlyLogitsProcessor), and a pure length knob
 (EosBiasLogitsProcessor). The limit alone already changes beam search (it
@@ -190,7 +196,7 @@ class PlausibleOnlyLogitsProcessor(AllowedTokensProcessor):
 
 class PriorSwapLogitsProcessor(AllowedTokensProcessor):
     def __init__(self, eos_id: int, target: Optional[Scorer] = None, prior: Optional[Scorer] = None,
-                 a: float = 0.0, b: float = 0.0, alpha: float = 0.1):
+                 a: float = 0.0, b: float = 0.0, alpha: float = 0.1, eos_bias: float = 0.0):
         super().__init__(alpha, eos_id)
         if a < 0 or b < 0:
             raise ValueError("a and b are 0 or more")
@@ -198,8 +204,11 @@ class PriorSwapLogitsProcessor(AllowedTokensProcessor):
             raise ValueError("a > 0 needs a source prior")
         if b > 0 and target is None:
             raise ValueError("b > 0 needs a target LM")
+        if eos_bias != 0 and a == 0 and b == 0:
+            raise ValueError("eos_bias here goes with a language model (a or b above 0); the length control "
+                             "with no language model is EosBiasLogitsProcessor")
         self.target, self.prior = target, prior
-        self.a, self.b = float(a), float(b)
+        self.a, self.b, self.eos_bias = float(a), float(b), float(eos_bias)
 
     @torch.no_grad()
     def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
@@ -213,6 +222,10 @@ class PriorSwapLogitsProcessor(AllowedTokensProcessor):
             fused = fused + self.b * self._checked(self.target(input_ids), logp, "target LM")
         if self.a > 0.0:
             fused = fused - self.a * self._checked(self.prior(input_ids), logp, "source prior")
+        if self.eos_bias != 0.0:
+            push = torch.zeros(logp.shape[-1], dtype=fused.dtype, device=fused.device)
+            push[self.eos_id] = self.eos_bias
+            fused = fused + push           # ending is still possible only where the captioner allows it
         return fused
 
     @staticmethod
