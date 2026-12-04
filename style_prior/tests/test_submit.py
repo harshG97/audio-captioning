@@ -387,3 +387,20 @@ def test_job_script_says_what_the_new_stages_will_do(scratch):
     assert f"FENSE of the results in: {scratch}/runs/{RUN}/style_prior  models:" in job_script(scratch, STAGE="fense").stdout
     tune = job_script(scratch, STAGE="decode", TARGETS="clotho", PRIORS="none lm", PUSH="0 -1 -2", EOS_BIAS="-1")
     assert "targets: clotho  priors: none lm  a: 0.3  b: 0.3 0.6  alpha: 0.1  eos bias: -1  push: 0 -1 -2" in tune.stdout
+
+
+def test_out_tag_gives_a_clotho_job_its_own_results_folder(scratch):
+    run = f"{scratch}/runs/{RUN}"
+    for job, extra, folder in (("clotho-confirm", {}, "style_prior_clotho_first10_a100"),
+                               ("clotho-fense", {"SPLIT": "val"}, "style_prior_clotho_first10_val_a100"),
+                               ("clotho-tune", {}, "style_prior_clotho_first10_val_a100"),
+                               ("clotho-decode", {}, "style_prior_clotho_first10_a100")):
+        got = settings(submit(job, scratch, RUN=RUN, VARIANT="first10", OUT_TAG="a100", **extra))
+        assert got["DECODE_OUT"] == f"{run}/{folder}", job
+    got = settings(submit("clotho-confirm", scratch, RUN=RUN, VARIANT="first10", OUT_TAG=""))
+    assert got["DECODE_OUT"] == f"{run}/style_prior_clotho_first10"
+    # Only the clotho jobs take it; a plain decode job keeps its own folder.
+    assert "DECODE_OUT" not in settings(submit("decode", scratch, RUN=RUN, OUT_TAG="a100"))
+    for bad in ("a/b", "a b", "../x"):
+        result = submit("clotho-confirm", scratch, RUN=RUN, VARIANT="first10", OUT_TAG=bad)
+        assert result.returncode != 0 and "OUT_TAG takes letters, digits" in result.stderr

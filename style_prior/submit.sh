@@ -36,6 +36,7 @@
 #   clotho-confirm:  VARIANT  TUNED [$STYLE_DIR/clotho_tuned_<VARIANT>.json, written by style_prior.tune]
 #   clotho-fense:    VARIANT  SPLIT [test; val scores the validation results]
 #   FENSE_DIR [$STYLE_DIR/fense, the two FENSE models: python -m style_prior.fense --download --models_dir ...]
+#   OUT_TAG [none]: any clotho job writes to <results folder>_<OUT_TAG> instead, for a second copy of a run
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
 #   AFTER=<job id>   start only after that job ended well (decode after lms)
 #   DRY_RUN=1        print the sbatch command and the settings instead of submitting
@@ -151,8 +152,14 @@ case $job in
         case $VARIANT in first10|windows) ;; *) echo "VARIANT is first10 or windows (got $VARIANT)" >&2; exit 1 ;; esac
         export DATASET=clotho DATASET_FEAT_DIR=${CLOTHO_FEAT_ROOT}_$VARIANT
         export HOME_CHECK=${HOME_CHECK:-val:data/paper_split/val.csv:val}
-        on_val() { export EVAL_SETS="validation:$CLOTHO_DATA/val.csv:val" DECODE_OUT=$RUN_DIR/style_prior_clotho_${VARIANT}_val; }
-        on_test() { export EVAL_SETS="evaluation:$CLOTHO_DATA/test.csv:test" DECODE_OUT=$RUN_DIR/style_prior_clotho_$VARIANT; }
+        # OUT_TAG: a second results folder for the same run, e.g. a copy run on another GPU type
+        # (OUT_TAG=a100 -> style_prior_clotho_<VARIANT>_a100). Two jobs must never share a folder.
+        case ${OUT_TAG:-} in
+            *[!A-Za-z0-9_-]*) echo "OUT_TAG takes letters, digits, _ and - (got $OUT_TAG)" >&2; exit 1 ;;
+        esac
+        tag=${OUT_TAG:+_$OUT_TAG}
+        on_val() { export EVAL_SETS="validation:$CLOTHO_DATA/val.csv:val" DECODE_OUT=$RUN_DIR/style_prior_clotho_${VARIANT}_val$tag; }
+        on_test() { export EVAL_SETS="evaluation:$CLOTHO_DATA/test.csv:test" DECODE_OUT=$RUN_DIR/style_prior_clotho_$VARIANT$tag; }
         unset BY_STYLE
         case $job in
             clotho-tune)    # the grid the setting is picked from, on validation
