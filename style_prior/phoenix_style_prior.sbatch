@@ -26,7 +26,9 @@
 #
 # Another dataset (submit.sh clotho-decode): DATASET, DATASET_FEAT_DIR and
 # HOME_CHECK are handed to decode.py, the results go to DECODE_OUT, and
-# BY_STYLE=1 adds the table with intervals (style_prior/by_style.py).
+# BY_STYLE=1 adds the table with intervals (style_prior/by_style.py). A run
+# with retrieved captions also gets DATASET_CACHE_DIR and DATASTORE, and
+# CONFIRM_ARGS sets the rule confirm.py reads (stage 3's).
 #
 # As in the decode job, FEAT_DIR, CACHE_DIR and LABELS_DIR in the environment
 # are NOT read: the run's own settings.txt says which inputs it was trained
@@ -81,6 +83,7 @@ echo "style sets and language models: $STYLE_DIR"
 RESULTS=${DECODE_OUT:-$RUN_DIR/style_prior}
 other_dataset() {
     [ "${DATASET:-audiocaps}" = audiocaps ] || echo "dataset: $DATASET  features: ${DATASET_FEAT_DIR:-}  results: ${DECODE_OUT:-}"
+    [ -z "${DATASET_CACHE_DIR:-}" ] || echo "retrieval: ${DATASET_CACHE_DIR}, datastore ds-${DATASTORE:-}"
 }
 need_lm() {
     [ -f "$LM_ROOT/$1/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || {
@@ -97,6 +100,7 @@ case $STAGE in
         TUNED=${TUNED:?set TUNED to the picks written by style_prior.tune (style_prior/submit.sh clotho-confirm sets it)}
         echo "picks: $TUNED  alpha: $ALPHA  eos bias: ${EOS_BIAS:-none}  FENSE models: $FENSE_DIR"
         other_dataset
+        [ -z "${CONFIRM_ARGS:-}" ] || echo "rule: $CONFIRM_ARGS"
         [ -f "$TUNED" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $TUNED: pick the settings first (python -m style_prior.tune)" >&2; exit 1; } ;;
     fense)
         echo "FENSE of the results in: $RESULTS  models: $FENSE_DIR" ;;
@@ -192,6 +196,9 @@ DATASET_ARGS=()
 if [ "${DATASET:-audiocaps}" != audiocaps ]; then
     DATASET_ARGS=(--dataset "$DATASET" --dataset_feat_dir "${DATASET_FEAT_DIR:?set DATASET_FEAT_DIR}"
                   --home_check "${HOME_CHECK:?set HOME_CHECK}")
+    if [ -n "${DATASET_CACHE_DIR:-}" ]; then
+        DATASET_ARGS+=(--dataset_cache_dir "$DATASET_CACHE_DIR" --datastore "${DATASTORE:?set DATASTORE}")
+    fi
 fi
 
 if [ "$STAGE" = confirm ]; then
@@ -238,7 +245,8 @@ if [ "$STAGE" = confirm ]; then
     fense_failed=0
     python -m style_prior.fense "$RUN_DIR" "${OUT_ARGS[@]}" --models_dir "$FENSE_DIR" || fense_failed=1
     echo "=== the picks against what they have to beat  $(date +%T)"
-    python -m style_prior.confirm "$RESULTS" --tuned "$TUNED"
+    # shellcheck disable=SC2086
+    python -m style_prior.confirm "$RESULTS" --tuned "$TUNED" ${CONFIRM_ARGS:-}
     if [ "$fense_failed" = 1 ]; then
         echo "=== done, but FENSE failed (see above): the last table has CIDEr only. Fix it and run clotho-fense, then this job again; nothing is decoded twice.  $(date)"
         exit 1

@@ -31,8 +31,11 @@ Then the rule that was fixed before the run, applied to this run:
     go     the tuned fusion is at least --go CIDEr above the tuned length
            control and the interval excludes zero
     stop   it is less than --stop above, or the interval includes zero
-and whether FENSE falls against plain decoding (an interval entirely below
-zero). The rule itself asks for the same on every seed.
+and whether FENSE falls (an interval entirely below zero) against plain
+decoding, or, with --fense_against length, against the tuned length control.
+The rule itself asks for the same on every seed. Stage 2 used the defaults;
+stage 3 (captioners with retrieved captions) reads --go 0.02 --stop 0.01
+--fense_against length, fixed in its plan.
 
 Writes confirm.txt and confirm.json into the results folder.
 """
@@ -48,7 +51,7 @@ import numpy as np
 from style_prior import aac_check, by_style, fense
 from style_prior.by_style import SAME_CIDER, group_rows, interval, signed
 from style_prior.summarize import fmt, fusion_stem, load, set_names, settings
-from style_prior.tune import PICK_LABELS, describe, set_line
+from style_prior.tune import PICK_LABELS, describe, retrieval_of, set_line
 
 METRICS = ("cider", "fense") + tuple(metric for metric, _ in aac_check.EXTRA)   # cider, fense first: their draws stay as they were
 METRIC_NAMES = {"cider": "CIDEr", "fense": "FENSE", **dict(aac_check.EXTRA)}
@@ -63,7 +66,7 @@ def paired(a: np.ndarray, b: np.ndarray, draws: np.ndarray) -> dict:
 
 
 def analyse(folder: str, tuned_path: str, set_name: Optional[str] = None, resamples: int = 10000, seed: int = 0,
-            go: float = 0.03, stop: float = 0.015) -> dict:
+            go: float = 0.03, stop: float = 0.015, fense_against: str = "plain") -> dict:
     out = Path(folder.rstrip("/"))
     if not (out / "inputs.txt").is_file():
         raise SystemExit(f"{out} holds no style_prior results (no inputs.txt)")
@@ -75,6 +78,10 @@ def analyse(folder: str, tuned_path: str, set_name: Optional[str] = None, resamp
         set_name = names[0]
     elif set_name not in names:
         raise SystemExit(f"{out} has no evaluation set '{set_name}'")
+    if tuned.get("retrieval", {}) != retrieval_of(out):
+        raise SystemExit(f"the picks in {tuned_path} were made on runs decoded with "
+                         f"{tuned.get('retrieval') or 'no retrieval'}, but {out} was decoded with "
+                         f"{retrieval_of(out) or 'no retrieval'}")
     if set_line(out, set_name).split("=", 1)[1] == tuned["set_spec"] or str(out) in tuned["folders"]:
         raise SystemExit(f"'{set_name}' in {out} is the set the picks were chosen on ({tuned['set_spec']}). "
                          "Confirming on it would show nothing: give the results on the evaluation set.")
@@ -129,7 +136,7 @@ def analyse(folder: str, tuned_path: str, set_name: Optional[str] = None, resamp
     n = len(references)
     record = {"run": out.parent.name, "folder": str(out), "set": set_name, "n_clips": n, "resamples": resamples,
               "seed": seed, "tuned": str(tuned_path), "chosen_on": tuned["set"], "made": tuned.get("made"),
-              "go": go, "stop": stop, "metrics": {}}
+              "go": go, "stop": stop, "fense_against": fense_against, "metrics": {}}
     for index, metric in enumerate(METRICS):
         if any(s[metric] is None for s in scored):
             continue
@@ -152,10 +159,15 @@ def analyse(folder: str, tuned_path: str, set_name: Optional[str] = None, resamp
                       "go": bool(gain["difference"] >= go - ROUNDING and low > 0),
                       "stop": bool(gain["difference"] < stop - ROUNDING or low <= 0 <= high)}
     if "fense" in record["metrics"]:
-        row = next(r for r in record["metrics"]["fense"]["rows"] if "tuned" in r["roles"])
-        record["rule"]["fense_change"] = row["change"]
-        record["rule"]["fense_interval"] = row["change_interval"]
-        record["rule"]["fense_falls"] = bool(row["change_interval"][1] < 0)
+        if fense_against == "length":
+            versus = record["metrics"]["fense"]["tuned_against"][0]       # the tuned length control
+            change, change_interval = versus["difference"], versus["interval"]
+        else:
+            row = next(r for r in record["metrics"]["fense"]["rows"] if "tuned" in r["roles"])
+            change, change_interval = row["change"], row["change_interval"]
+        record["rule"]["fense_change"] = change
+        record["rule"]["fense_interval"] = change_interval
+        record["rule"]["fense_falls"] = bool(change_interval[1] < 0)
     return record
 
 
@@ -202,7 +214,8 @@ def table(record: dict) -> str:
     lines += ["", f"the rule on this run: tuned fusion minus tuned length control is {signed(rule['gain'])} "
                   f"{bracket(rule['interval'])} CIDEr, which {verdict}"]
     if "fense_falls" in rule:
-        lines.append(f"FENSE against plain decoding: {signed(rule['fense_change'])} {bracket(rule['fense_interval'])}, "
+        against = "the tuned length control" if record.get("fense_against") == "length" else "plain decoding"
+        lines.append(f"FENSE against {against}: {signed(rule['fense_change'])} {bracket(rule['fense_interval'])}, "
                      + ("which is a fall: the interval is entirely below zero" if rule["fense_falls"]
                         else "which is not a fall"))
     lines.append("the rule asks for the same on every seed")
@@ -216,6 +229,9 @@ def main(argv=None) -> None:
     p.add_argument("--set", default=None, help="The evaluation set, if the folder holds several")
     p.add_argument("--go", type=float, default=0.03, help="CIDEr over the tuned length control that counts as a go")
     p.add_argument("--stop", type=float, default=0.015, help="Under this, a stop")
+    p.add_argument("--fense_against", default="plain", choices=["plain", "length"],
+                   help="What the tuned fusion's FENSE must not fall against: plain decoding (stage 2) or the "
+                        "tuned length control (stage 3)")
     p.add_argument("--resamples", type=int, default=10000, help="Bootstrap resamples")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--no_write", action="store_true", help="Print only; do not write confirm.txt and .json")
@@ -224,7 +240,8 @@ def main(argv=None) -> None:
         raise SystemExit(f"--resamples must be 100 or more for a 95% interval (got {args.resamples})")
     if not 0 <= args.stop <= args.go:
         raise SystemExit("--stop is 0 or more and at most --go")
-    record = analyse(args.folder, args.tuned, args.set, args.resamples, args.seed, args.go, args.stop)
+    record = analyse(args.folder, args.tuned, args.set, args.resamples, args.seed, args.go, args.stop,
+                     args.fense_against)
     text = table(record)
     print(text, end="", flush=True)
     if not args.no_write:

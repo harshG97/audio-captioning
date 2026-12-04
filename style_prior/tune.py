@@ -43,6 +43,16 @@ def set_line(out: Path, name: str) -> str:
     return next(line for line in (out / "inputs.txt").read_text().splitlines() if line.startswith(f"SET_{name}="))
 
 
+def retrieval_of(out: Path) -> dict:
+    """The retriever and datastore a results folder was decoded with ({} for runs without retrieval)."""
+    found = {}
+    for line in (out / "inputs.txt").read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key in ("RETRIEVER", "DATASTORE"):
+            found[key.lower()] = value
+    return found
+
+
 def read_folder(out: Path, name: str) -> dict:
     """{(kind, folder relative to the results, stem): {"label", "cider", "words"}} for one results folder."""
     found = {}
@@ -80,6 +90,12 @@ def choose(folders: list[str], set_name: Optional[str] = None, target: Optional[
         if set_line(out, set_name) != spec:
             raise SystemExit(f"'{set_name}' is not the same set in every folder:\n  {outs[0]}: {spec}\n"
                              f"  {out}: {set_line(out, set_name)}")
+    # One pick per family: runs with retrieval are tuned with the runs of their own retriever and datastore.
+    family = retrieval_of(outs[0])
+    for out in outs[1:]:
+        if retrieval_of(out) != family:
+            raise SystemExit(f"the folders were not decoded with the same retriever and datastore:\n"
+                             f"  {outs[0]}: {family or 'no retrieval'}\n  {out}: {retrieval_of(out) or 'no retrieval'}")
 
     per_folder = [read_folder(out, set_name) for out in outs]
     keys = list(dict.fromkeys(k for found in per_folder for k in found))
@@ -166,7 +182,7 @@ def choose(folders: list[str], set_name: Optional[str] = None, target: Optional[
     return {"made": time.strftime("%Y-%m-%d %H:%M:%S"), "set": set_name, "set_spec": spec.split("=", 1)[1],
             "folders": [str(o) for o in outs], "target": target, "chosen_by": "CIDEr averaged over the folders",
             "picks": picks, "length": length, "plain": plain, "grid": grid, "notes": notes,
-            "ranking": sorted(fusion, key=lambda f: -f["mean_cider"])}
+            "ranking": sorted(fusion, key=lambda f: -f["mean_cider"]), **({"retrieval": family} if family else {})}
 
 
 def same_picks(a: dict, b: dict) -> bool:

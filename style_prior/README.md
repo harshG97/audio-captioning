@@ -300,6 +300,78 @@ The job (no GPU, 8 CPUs) runs three things:
 Download the models in the same kind of shell the job is submitted from: the
 job inherits its Hugging Face cache location (`HF_HOME`) from it.
 
+## Retrieval on Clotho (stage 3)
+
+The plan and its rule are in the project doc `clotho-stage3-retrieval-plan.md`.
+Two families of captioners with K=3 retrieved captions in the prompt, each
+trained and decoded with its own retriever:
+
+* **laion**: `laion/clap-htsat-unfused`, RECAP's retriever. The runs exist:
+  `a_paper_k3_beats-medium-official_s42` and `_s1` (caches `features_unfused`).
+* **drcap**: DRCap's CLAP (`drcap_clap/`), trained without AudioCaps or
+  Clotho clips. Its captioners are trained here, on caches built by the
+  `retrieval-drcap` job.
+
+On Clotho each is decoded from one of two datastores: `clotho` (the Clotho
+development captions) or `ac` (the paper-split AudioCaps training captions).
+
+Once, on a login node (downloads, a few MB plus LAION-CLAP's 600 MB):
+
+```bash
+conda activate audio
+pip install --no-deps torchlibrosa==0.1.0                            # DRCap's CLAP computes its spectrogram with it
+python -m style_prior.drcap_clap --download --text_dir ~/models/drcap_clap/roberta-base   # roberta-base tokenizer, config
+HF_HOME=/storage/project/r-amadabhushi9-ext_em/hgupta312/.cache/huggingface \
+  python -c "from transformers import ClapModel, AutoProcessor as P; m='laion/clap-htsat-unfused'; ClapModel.from_pretrained(m); P.from_pretrained(m)"
+```
+
+DRCap's checkpoint goes to `~/models/drcap_clap/DRCap/clap/best_model.pt`, with
+its training log in `logging/output.txt` (the Google Drive folder in SLAM-LLM's
+`examples/drcap_zeroshot_aac/README.md`).
+
+Then:
+
+```bash
+# once each, no RUN: the checks, then the caches
+style_prior/submit.sh retrieval-laion
+style_prior/submit.sh retrieval-drcap
+# the new captioners (main project), on DRCap's training caches
+K=3 DECODER_NAME=gpt2-medium FEAT_DIR=$HOME/scratch/recap/features_beats \
+  CACHE_DIR=$HOME/scratch/recap/features_drcap TAG=beats-medium-drcap SEED=42 scripts/submit.sh run-a
+# per run: as stage 2, with RETRIEVER and DATASTORE
+RUN=<run> RETRIEVER=laion DATASTORE=clotho VARIANT=first10 style_prior/submit.sh clotho-tune
+RUN=<run> RETRIEVER=laion DATASTORE=ac VARIANT=first10 style_prior/submit.sh clotho-decode   # arm C, plain only
+```
+
+What the jobs check before they write anything:
+
+* **retrieval-laion**: the LAION encoder as run here must reproduce the
+  AudioCaps test caches the runs were trained with (same top caption for at
+  least 97% of clips, same four for at least 90%). Unfused CLAP crops clips
+  longer than 10 s at random, so the code cuts every clip to its first 10 s
+  first: the window the captioner's `first10` features see. AudioCaps clips
+  are 10 s, so for them nothing changes.
+* **retrieval-drcap**: the checkpoint loads strictly (every weight named as
+  the rebuilt model names it) and must retrieve on Clotho's evaluation set as
+  its own training log says after its last epoch, recall at 10 within 5
+  points both ways. This reads Clotho evaluation audio and captions to check
+  the retriever only. The training caches must cover exactly the clips of the
+  LAION caches, since the training job keeps only clips with a cache entry.
+* **decoding**: a run with retrieved captions needs `--dataset_cache_dir` and
+  `--datastore`; the caches' `retriever.txt` must equal its own cache folder's
+  `retriever.txt` or `clap.txt`; every clip needs its entry; one datastore per
+  results folder (`..._ds-clotho`, `..._ds-ac`). The prompt is built as in
+  training, from the first K captions of the entry. The home check decodes the
+  run's own AudioCaps validation set with its own caches first, as for any run.
+
+The tuning grid for these runs is the plan's 64 settings (A 0.3 0.6 0.9, B 0.3
+to 1.2, push 0 to -3; 16 hours), the picks go to
+`clotho_tuned_<VARIANT>_kr-<RETRIEVER>.json`, and confirm (3 hours: nothing is
+decoded on evaluation before it) reads stage 3's rule (`--go 0.02 --stop 0.01
+--fense_against length`). `tune.py` refuses folders of different retrievers or
+datastores, records the family in the picks, and `confirm.py` applies picks only
+to folders of that family.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -337,7 +409,9 @@ job inherits its Hugging Face cache location (`HF_HOME`) from it.
 * Cross-attention captioners only (the GPT-2 runs). Prefix models (Qwen) are
   refused: their tokenizer differs from the style LMs'.
 * On a run with retrieved captions or sound labels in the prompt, the style
-  LMs see only "This audio sounds like" and the words generated so far. The
+  LMs see only "This audio sounds like" and the words generated so far; the
+  `all` prior LM does not know the retrieved captions either.
+* On another dataset, runs with sound labels are refused. The
   `zero` prior keeps the full prompt and drops only the audio.
 * The extra models are run without caching, so a fusion setting takes several
   times as long as plain decoding.
@@ -366,5 +440,7 @@ job inherits its Hugging Face cache location (`HF_HOME`) from it.
 | `aac_check.py` | those set against the project's CIDEr and FENSE, and their tables |
 | `clotho_captions.py` | Clotho's caption files, one row per caption, in the captioner's form |
 | `clotho_features.py` | BEATs features of long clips, checked against the run's own features |
-| `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
+| `retrieve.py` | stage 3: the retrievers' checks, DRCap's training caches, the Clotho caches |
+| `drcap_clap/` | DRCap's CLAP, rebuilt from SLAM-LLM's code (MIT) so its checkpoint loads strictly |
+| `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
 | `tests/` | `python -m pytest style_prior/tests -q` |

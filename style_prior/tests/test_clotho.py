@@ -606,10 +606,16 @@ def test_features_made_with_another_encoder_are_refused(world, clotho, tmp_path,
     assert not (run / "style_prior_clotho_windows").exists()
 
 
-def test_runs_with_retrieval_or_labels_are_not_taken(world, clotho, tmp_path, clean_env, monkeypatch):
+def test_runs_with_labels_are_not_taken(world, clotho, tmp_path, clean_env, monkeypatch):
+    """Runs with retrieval are taken with their caches (test_stage3.py); runs with sound labels are not."""
     run = copy_run(world, tmp_path)
-    monkeypatch.setattr(decode.Captioner, "prompt_has_more_than_base", property(lambda self: True))
-    with pytest.raises(SystemExit, match="retrieved captions or sound labels"):
+    real = decode.Captioner.__init__
+
+    def with_labels(self, *args, **kwargs):
+        real(self, *args, **kwargs)
+        self.labels_k = 5
+    monkeypatch.setattr(decode.Captioner, "__init__", with_labels)
+    with pytest.raises(SystemExit, match="trained with sound labels in its prompt"):
         decode_clotho(run, world, clotho)
     assert not (run / "style_prior_clotho_windows").exists()
 

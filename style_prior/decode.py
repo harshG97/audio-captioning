@@ -25,8 +25,16 @@ with, so the inputs are checked in two other ways. The features come from
 style_prior.clotho_features, which proves its encoder against the features
 the run was trained on. And before anything is decoded here, one of the run's
 own evaluation sets (--home_check) is decoded plain and must give the run's
-own captions, as in step 1. Only runs without retrieval and without sound
-labels are taken, and the results need a folder of their own (--output_dir).
+own captions, as in step 1. Runs with sound labels are not taken, and the
+results need a folder of their own (--output_dir).
+
+A run trained with retrieved captions also needs that dataset's caches
+(--dataset_cache_dir, made by style_prior.retrieve) and which datastore to
+retrieve from (--datastore: clotho, the Clotho development captions, or ac,
+the AudioCaps training captions). The caches must come from the retriever the
+run was trained with (retriever.txt there against retriever.txt or clap.txt
+in the run's own cache folder), and every clip must have its entry. The
+prompt is then built as in training: the first K captions of the entry.
 
 Writes only into <run>/style_prior/ (or --output_dir):
     inputs.txt                                    what the results were made with
@@ -58,7 +66,7 @@ from model.device import best_device
 from model.prefix_lm import AudioPrefixConfig, load_captioner
 from retrieval.prompt_builder import (GENERATION_STOP_STRINGS, build_prompt, checkpoint_retrieval_k,
                                       checkpoint_sound_labels, first_k, select_sound_labels)
-from style_prior import run_settings
+from style_prior import retrieve, run_settings
 from style_prior.fusion import (EosBiasLogitsProcessor, LMScorer, PlausibleOnlyLogitsProcessor,
                                 PriorSwapLogitsProcessor, WithProcessor, ZeroAudioScorer)
 from style_prior.lm_format import check_compatible, lm_prefix_ids, load_tokenizer, read_info, run_start_id
@@ -103,12 +111,23 @@ def parse_sets(specs: list[str]) -> list[tuple[str, str, str]]:
 @dataclass
 class OtherDataset:
     """Clips of a dataset the run was not trained on, with features made for
-    them by style_prior.clotho_features."""
+    them by style_prior.clotho_features, and, for a run with retrieval, caches
+    made for them by style_prior.retrieve."""
     name: str
     feat_dir: str
+    cache_dir: Optional[str] = None
+    datastore: Optional[str] = None
+    cache_k: int = 0
 
     def features(self, split: str) -> str:
         return f"{self.feat_dir}/{self.name}_{split}.hdf5"
+
+    @property
+    def retrieves(self) -> bool:
+        return self.cache_dir is not None
+
+    def cache(self, split: str) -> str:
+        return f"{self.cache_dir}/retrieved_top{self.cache_k}_ds-{self.datastore}_{split}.json"
 
     def encoder(self) -> str:
         """What the features folder says it was made with."""
@@ -176,11 +195,19 @@ class Captioner:
         for access_id, caption in zip(df["access_id"].astype(str), df["caption"].astype(str)):
             references.setdefault(access_id, []).append(caption)
         if other:
-            if self.prompt_has_more_than_base:
-                raise SystemExit(f"{self.inputs.run_dir} was trained with retrieved captions or sound labels in "
-                                 f"its prompt; there are none for {other.name}")
-            features_path, cache_path = other.features(split), "(no retrieval)"
-            cache, sound_labels = {access_id: [] for access_id in references}, None
+            if self.labels_k > 0 or (self.inputs.k > 0) != other.retrieves:
+                raise SystemExit(f"{self.inputs.run_dir}: its prompt and the inputs given for {other.name} do not "
+                                 "match (sound labels are not supported there; retrieved captions need caches)")
+            features_path, sound_labels = other.features(split), None
+            if other.retrieves:
+                cache_path = other.cache(split)
+                cache = json.loads(Path(cache_path).read_text())
+                lost = sorted(set(references) - set(cache))
+                if lost:
+                    raise SystemExit(f"{len(lost)} clips of {csv_path} have no entry in {cache_path}, e.g. {lost[0]}")
+            else:
+                cache_path = "(no retrieval)"
+                cache = {access_id: [] for access_id in references}
         else:
             features_path, cache_path = self.inputs.features(split), self.inputs.cache(split)
             cache = json.loads(Path(cache_path).read_text())
@@ -235,6 +262,9 @@ def inputs_record(inputs: run_settings.RunInputs, sets: list[tuple[str, str, str
     if other:       # only then, so the record of a run's own dataset stays what it always was
         lines += [f"DATASET={other.name}", f"DATASET_FEAT_DIR={other.feat_dir}", f"DATASET_FEATURES={other.encoder()}",
                   "HOME_CHECK=" + ":".join(home_check)]
+        if other.retrieves:     # likewise: folders of runs without retrieval keep their record
+            lines += [f"DATASET_CACHE_DIR={other.cache_dir}", f"DATASTORE=ds-{other.datastore}",
+                      f"RETRIEVER={retrieve.retriever_of(other.cache_dir)}"]
     lines += [f"SET_{name}={csv}:{split}" for name, csv, split in sets]
     lines.append(f"DECODING=beams {NUM_BEAMS}, length penalty {fmt(LENGTH_PENALTY)}, "
                  f"up to {MAX_NEW_TOKENS} new tokens")
@@ -355,6 +385,10 @@ def main(argv=None) -> None:
                         "--home_check and --output_dir.")
     p.add_argument("--dataset_feat_dir", default=None,
                    help="Features of that other dataset, made by style_prior.clotho_features")
+    p.add_argument("--dataset_cache_dir", default=None,
+                   help="For a run with retrieval: that dataset's caches, made by style_prior.retrieve")
+    p.add_argument("--datastore", default=None, choices=sorted(retrieve.DATASTORES),
+                   help="Which of those caches: clotho (Clotho development captions) or ac (AudioCaps training captions)")
     p.add_argument("--home_check", default=None, metavar="NAME:CSV:SPLIT",
                    help="One of the run's own evaluation sets, decoded plain first: it must give the run's "
                         "own captions (preds_<name>.json)")
@@ -401,16 +435,36 @@ def main(argv=None) -> None:
                 raise SystemExit(f"--dataset {args.dataset} is not the run's own dataset: it needs --{option}")
         other = OtherDataset(args.dataset, args.dataset_feat_dir.rstrip("/"))
         other.require_encoder_of(inputs.feat_dir)
+        if inputs.k > 0:
+            if not (args.dataset_cache_dir and args.datastore):
+                raise SystemExit(f"{inputs.run_dir} was trained with {inputs.k} retrieved captions in its prompt: "
+                                 f"decoding {args.dataset} needs --dataset_cache_dir and --datastore")
+            if inputs.cache_variant:
+                raise SystemExit(f"{inputs.run_dir} was trained on '{inputs.cache_variant}' caches; style_prior.retrieve "
+                                 "makes plain top-k caches only")
+            home_retriever = retrieve.retriever_of(inputs.cache_dir)
+            their_retriever = retrieve.retriever_of(args.dataset_cache_dir)
+            if home_retriever is None or home_retriever != their_retriever:
+                raise SystemExit(f"{args.dataset_cache_dir} was made with retriever '{their_retriever}', but the run was "
+                                 f"trained on caches made with '{home_retriever}' ({inputs.cache_dir}). A captioner is "
+                                 "decoded only with its own retriever.")
+            other = OtherDataset(args.dataset, args.dataset_feat_dir.rstrip("/"),
+                                 args.dataset_cache_dir.rstrip("/"), args.datastore, inputs.cache_k)
+        elif args.dataset_cache_dir or args.datastore:
+            raise SystemExit(f"{inputs.run_dir} was trained without retrieval: --dataset_cache_dir and --datastore "
+                             "do not apply")
         home, = parse_sets([args.home_check])
         if not Path(inputs.run_dir, f"preds_{home[0]}.json").is_file():
             raise SystemExit(f"{inputs.run_dir} has no preds_{home[0]}.json to check plain decoding against")
         if Path(args.output_dir).resolve() == Path(inputs.run_dir, "style_prior").resolve():
             raise SystemExit(f"{args.output_dir} holds the results on the run's own dataset; give "
                              f"{args.dataset} its own --output_dir")
-    elif args.dataset_feat_dir or args.home_check:
-        raise SystemExit("--dataset_feat_dir and --home_check go with a --dataset other than the run's own")
-    needed = [f for _, csv, split in sets for f in ([csv, other.features(split)] if other
-                                                    else [csv, *inputs.needed(split)])]
+    elif args.dataset_feat_dir or args.home_check or args.dataset_cache_dir or args.datastore:
+        raise SystemExit("--dataset_feat_dir, --home_check, --dataset_cache_dir and --datastore go with a --dataset "
+                         "other than the run's own")
+    needed = [f for _, csv, split in sets for f in ([csv, other.features(split)] + ([other.cache(split)]
+                                                                                    if other.retrieves else [])
+                                                    if other else [csv, *inputs.needed(split)])]
     if home:
         needed += [home[1], *inputs.needed(home[2])]
     for f in needed:
@@ -422,13 +476,20 @@ def main(argv=None) -> None:
           f"labels: {f'{inputs.labels} from {inputs.labels_dir}' if inputs.labels else 'none'}")
     if other:
         print(f"dataset: {other.name}  features: {other.feat_dir} ({other.encoder()})")
+        if other.retrieves:
+            print(f"retrieval: {other.cache_dir}, datastore ds-{other.datastore} "
+                  f"({retrieve.retriever_of(other.cache_dir)})")
     print(f"results: {out}")
 
     device = torch.device(args.device) if args.device else best_device()
     captioner = Captioner(inputs, device)
-    if other and captioner.prompt_has_more_than_base:
-        raise SystemExit(f"{inputs.run_dir} was trained with retrieved captions or sound labels in its prompt. "
-                         f"This version decodes {other.name} with runs that have neither.")
+    if other and captioner.labels_k > 0:
+        raise SystemExit(f"{inputs.run_dir} was trained with sound labels in its prompt. This version decodes "
+                         f"{other.name} with runs that have none.")
+    trained_rag = bool(getattr(captioner.model.config, "rag", False))
+    if other and trained_rag != other.retrieves:
+        raise SystemExit(f"{inputs.run_dir}: settings.txt says K={inputs.k}, but the checkpoint was trained "
+                         f"{'with' if trained_rag else 'without'} retrieved captions")
     tokenizer = captioner.tokenizer
     prefix = lm_prefix_ids(tokenizer, captioner.start_id)
     # Every language model is checked now, before the first caption is decoded.

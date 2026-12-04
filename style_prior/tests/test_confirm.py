@@ -282,3 +282,41 @@ def test_table_and_main(results, tmp_path, capsys):
             confirm.main([str(results), "--tuned", tuned, *flags])
     with pytest.raises(SystemExit, match="no style_prior results"):
         confirm.main([str(tmp_path / "nowhere"), "--tuned", tuned])
+
+
+def test_stage3_reads_fense_against_the_tuned_length_control(results, tmp_path, capsys):
+    """Stage 3's rule: FENSE of the tuned fusion must not fall against the tuned length control
+    (stage 2's: against plain decoding). Here it rises over plain decoding but falls against the control."""
+    tuned = tuned_file(tmp_path / "tuned.json")
+    sims = {("base", ""): 0.50, ("length", "eos-1"): 0.70, ("clotho/lm", "a0.3_b0.6_eos-1"): 0.58}
+    score_fense(results, lambda folder, stem: sims.get((folder, stem), 0.40))
+    plain = confirm.analyse(str(results), tuned, resamples=300)
+    assert plain["fense_against"] == "plain" and plain["rule"]["fense_falls"] is False
+    assert plain["rule"]["fense_change"] == pytest.approx(0.08)
+    stage3 = confirm.analyse(str(results), tuned, resamples=300, go=0.02, stop=0.01, fense_against="length")
+    assert stage3["rule"]["fense_change"] == pytest.approx(-0.12) and stage3["rule"]["fense_falls"] is True
+    assert stage3["metrics"] == plain["metrics"] and (stage3["go"], stage3["stop"]) == (0.02, 0.01)
+    text = confirm.table(stage3)
+    assert "FENSE against the tuned length control: -0.120" in text and "which is a fall" in text
+    assert "FENSE against plain decoding" in confirm.table(plain)
+    confirm.main([str(results), "--tuned", tuned, "--resamples", "300", "--go", "0.02", "--stop", "0.01",
+                  "--fense_against", "length", "--no_write"])
+    assert "FENSE against the tuned length control" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        confirm.main([str(results), "--tuned", tuned, "--fense_against", "control"])
+
+
+def test_picks_are_confirmed_only_on_their_own_retrieval_family(results, tmp_path):
+    tuned = tuned_file(tmp_path / "tuned.json")
+    with open(results / "inputs.txt", "a") as f:
+        f.write("DATASTORE=ds-clotho\nRETRIEVER=laion/clap-htsat-unfused\n")
+    with pytest.raises(SystemExit, match="made on runs decoded with no retrieval"):
+        confirm.analyse(str(results), tuned, resamples=300)
+    record = json.loads(open(tuned).read())
+    record["retrieval"] = {"retriever": "drcap-clap sha256=x", "datastore": "ds-clotho"}
+    open(tuned, "w").write(json.dumps(record))
+    with pytest.raises(SystemExit, match="but .* was decoded with"):
+        confirm.analyse(str(results), tuned, resamples=300)
+    record["retrieval"] = {"retriever": "laion/clap-htsat-unfused", "datastore": "ds-clotho"}
+    open(tuned, "w").write(json.dumps(record))
+    assert confirm.analyse(str(results), tuned, resamples=300)["rule"]

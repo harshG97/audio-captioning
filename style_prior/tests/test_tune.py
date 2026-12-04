@@ -211,3 +211,23 @@ def test_untuned_has_to_be_a_setting(text):
 def test_untuned_without_a_prior_has_no_a():
     assert tune.parse_untuned("none:0.3:0.6") == ("none", 0.0, 0.6)
     assert tune.parse_untuned("zero:0.3:0.6") == ("zero", 0.3, 0.6)
+
+
+def test_one_pick_per_retrieval_family(tmp_path):
+    """Runs with retrieved captions are tuned with the runs of their own retriever and datastore only,
+    and the picks say which family they belong to."""
+    outs = folders(tmp_path)
+    plain = tune.choose(outs)
+    assert "retrieval" not in plain                                       # stage 2's records stay as they were
+    for out in outs:
+        with open(f"{out}/inputs.txt", "a") as f:
+            f.write("DATASET_CACHE_DIR=/c\nDATASTORE=ds-clotho\nRETRIEVER=laion/clap-htsat-unfused\n")
+    record = tune.choose(outs)
+    assert record["retrieval"] == {"retriever": "laion/clap-htsat-unfused", "datastore": "ds-clotho"}
+    text = open(f"{outs[1]}/inputs.txt").read()
+    open(f"{outs[1]}/inputs.txt", "w").write(text.replace("RETRIEVER=laion/clap-htsat-unfused", "RETRIEVER=drcap-clap sha256=x"))
+    with pytest.raises(SystemExit, match="not decoded with the same retriever and datastore"):
+        tune.choose(outs)
+    open(f"{outs[1]}/inputs.txt", "w").write("FEAT_DIR=/f\nDATASET=clotho\nSET_validation=/clotho/val.csv:val\nDECODING=x\n")
+    with pytest.raises(SystemExit, match="no retrieval"):
+        tune.choose(outs)

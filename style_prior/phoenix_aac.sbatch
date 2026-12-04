@@ -59,7 +59,8 @@ python -m style_prior.aac_check "$RESULTS"
 if [ -n "${TUNED:-}" ]; then
     if [ -f "$TUNED" ]; then
         echo "=== the picks against what they have to beat  $(date +%T)"
-        python -m style_prior.confirm "$RESULTS" --tuned "$TUNED"
+        # shellcheck disable=SC2086
+        python -m style_prior.confirm "$RESULTS" --tuned "$TUNED" ${CONFIRM_ARGS:-}
     else
         echo "note: no $TUNED, so confirm.txt is not made again"
     fi

@@ -18,6 +18,14 @@
 #   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-fense      FENSE of what is decoded
 #   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-aac        aac-metrics on what is decoded (CPU)
 #
+# Stage 3, captioners with retrieved captions (see README.md, "Retrieval on Clotho"):
+#   style_prior/submit.sh retrieval-laion     check LAION-CLAP, then its Clotho caches (no RUN)
+#   style_prior/submit.sh retrieval-drcap     check DRCap's CLAP, then its training and Clotho caches (no RUN)
+#   RUN=<run with K>0> RETRIEVER=laion|drcap DATASTORE=clotho|ac VARIANT=first10 style_prior/submit.sh clotho-...
+#     A run trained with retrieved captions is decoded with its own retriever's caches, from one datastore:
+#     clotho (the Clotho development captions) or ac (the AudioCaps training captions; plain decoding only).
+#     Results go to <run>/style_prior_clotho_<VARIANT>_ds-<DATASTORE>[_val]/.
+#
 # RUN is a finished run: its folder name under RUNS_DIR ($SCRATCH_RECAP/runs),
 # or a path. Cluster settings are the ones scripts/submit.sh uses
 # (RECAP_ACCOUNT, RECAP_QOS, RECAP_GPU, RECAP_CPUS, RECAP_MEM, NOTIFY_EMAIL).
@@ -39,6 +47,13 @@
 #   FENSE_DIR [$STYLE_DIR/fense, the two FENSE models: python -m style_prior.fense --download --models_dir ...]
 #   clotho-aac:      VARIANT  SPLIT [test]  AAC_ENV [aacm, the environment with aac-metrics]
 #                    TUNED [as clotho-confirm; on test, confirm.txt is made again with the new metrics]
+#   retrieval-*:     CLOTHO_DIR, CLOTHO_DATA as above; CACHE_LIKE [$SCRATCH_RECAP/features_unfused]
+#                    OUT_ROOT [$SCRATCH_RECAP/clotho_retrieval]; drcap: DRCAP_DIR [~/models/drcap_clap]
+#                    FEATURES_DRCAP [$SCRATCH_RECAP/features_drcap, the training caches]
+#   runs with retrieval: RETRIEVER, DATASTORE; CLOTHO_RETRIEVAL_ROOT [$SCRATCH_RECAP/clotho_retrieval];
+#                    clotho-tune's grid becomes A ["0.3 0.6 0.9"] PUSH ["0 -1 -2 -3"] (16 hours);
+#                    TUNED [$STYLE_DIR/clotho_tuned_<VARIANT>_kr-<RETRIEVER>.json]; the rule read by
+#                    confirm is stage 3's (CONFIRM_ARGS ["--go 0.02 --stop 0.01 --fense_against length"])
 #   OUT_TAG [none]: any clotho job writes to <results folder>_<OUT_TAG> instead, for a second copy of a run
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
 #   AFTER=<job id>   start only after that job ended well (decode after lms)
@@ -80,6 +95,10 @@ jobs:
   clotho-aac      on CPU: METEOR, SPICE, SPIDEr, SPIDEr-FL and the reference FENSE from
             aac-metrics for everything decoded there, set against the project's own
             CIDEr and FENSE (aac.txt), and confirm.txt again. Decodes nothing.
+  retrieval-laion LAION-CLAP as run here must give the caches the runs were trained with;
+            then its caches for Clotho validation and evaluation. No RUN. Once.
+  retrieval-drcap DRCap's CLAP must retrieve as its training log says; then the training
+            caches for the new captioners (FEATURES_DRCAP) and its Clotho caches. No RUN. Once.
 USAGE
 }
 
@@ -102,6 +121,8 @@ case $job in
     clotho-fense) time=00:30:00 ;;
     # SPICE parses every caption and reference again for each setting: a few minutes each.
     clotho-aac) time=03:00:00 ;;
+    # Encoding 43,000 AudioCaps clips and 2,090 Clotho clips, and 62,000 captions: under an hour.
+    retrieval-laion|retrieval-drcap) time=03:00:00 ;;
     *) echo "unknown job: $job" >&2; usage >&2; exit 1 ;;
 esac
 
@@ -120,11 +141,24 @@ fi
 
 SCRATCH_RECAP=${SCRATCH_RECAP:-$HOME/scratch/recap}
 RUNS_DIR=${RUNS_DIR:-$SCRATCH_RECAP/runs}
+if [[ $job == retrieval-* ]]; then
+    # No run: the caches belong to a retriever, and every run of its family uses them.
+    unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE TUNED AAC_ENV DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS
+    export STAGE=${job#retrieval-} SCRATCH_RECAP
+    stage=retrieval script=style_prior/phoenix_retrieval.sbatch
+    SHOWN="STAGE|SCRATCH_RECAP|CLOTHO_DIR|CLOTHO_DATA|CACHE_LIKE|OUT_ROOT|FEATURES_DRCAP|DRCAP_DIR|AUDIO_DIR"
+else
 : "${RUN:?set RUN to a finished run: its folder name under $RUNS_DIR, or a path}"
 case $RUN in */*) RUN_DIR=${RUN%/} ;; *) RUN_DIR=$RUNS_DIR/$RUN ;; esac
 for f in model.safetensors config.json settings.txt; do
     [ -f "$RUN_DIR/$f" ] || { echo "$RUN_DIR has no $f: not a finished run" >&2; exit 1; }
 done
+# K: how many retrieved captions the run was trained with (settings.txt: KEY=VALUE, one or several to
+# a line). Every training job writes it; without it, 0. decode.py then still refuses a checkpoint
+# trained with retrieved captions.
+RUN_K=$(tr ' ' '\n' < "$RUN_DIR/settings.txt" | sed -n 's/^K=//p' | tail -1)
+RUN_K=${RUN_K:-0}
+[[ $RUN_K =~ ^[0-9]+$ ]] || { echo "$RUN_DIR/settings.txt says K=$RUN_K" >&2; exit 1; }
 
 NUMBER='^([0-9]+\.?[0-9]*|\.[0-9]+)$'
 check_numbers() {  # check_numbers <name> <pattern> <values...>
@@ -160,23 +194,52 @@ case $job in
         case $VARIANT in first10|windows) ;; *) echo "VARIANT is first10 or windows (got $VARIANT)" >&2; exit 1 ;; esac
         export DATASET=clotho DATASET_FEAT_DIR=${CLOTHO_FEAT_ROOT}_$VARIANT
         export HOME_CHECK=${HOME_CHECK:-val:data/paper_split/val.csv:val}
+        # A run with retrieved captions: its retriever's caches, one datastore per results folder.
+        ds=''
+        unset DATASET_CACHE_DIR CONFIRM_ARGS
+        if [ "$RUN_K" -gt 0 ]; then
+            case ${RETRIEVER:-} in laion|drcap) ;; *) echo "$RUN_DIR was trained with K=$RUN_K retrieved captions: set RETRIEVER to laion or drcap (the one it was trained with)" >&2; exit 1 ;; esac
+            case ${DATASTORE:-} in clotho|ac) ;; *) echo "$RUN_DIR was trained with K=$RUN_K retrieved captions: set DATASTORE to clotho or ac" >&2; exit 1 ;; esac
+            export DATASTORE DATASET_CACHE_DIR=${CLOTHO_RETRIEVAL_ROOT:-$SCRATCH_RECAP/clotho_retrieval}_$RETRIEVER
+            ds=_ds-$DATASTORE
+            # Stage 3's rule (fixed before any of these runs was decoded on Clotho): +0.02 to go on, under
+            # +0.01 to stop, and FENSE must not fall against the tuned length control.
+            export CONFIRM_ARGS="--go 0.02 --stop 0.01 --fense_against length"
+            if [ "$DATASTORE" = ac ]; then
+                case $job in clotho-tune|clotho-confirm) echo "DATASTORE=ac is decoded plain only (clotho-decode); tuning and confirming use DATASTORE=clotho" >&2; exit 1 ;; esac
+            fi
+        elif [ -n "${RETRIEVER:-}${DATASTORE:-}" ]; then
+            echo "$RUN_DIR was trained without retrieval: RETRIEVER and DATASTORE do not apply" >&2; exit 1
+        else
+            unset DATASTORE
+        fi
         # OUT_TAG: a second results folder for the same run, e.g. a copy run on another GPU type
         # (OUT_TAG=a100 -> style_prior_clotho_<VARIANT>_a100). Two jobs must never share a folder.
         case ${OUT_TAG:-} in
             *[!A-Za-z0-9_-]*) echo "OUT_TAG takes letters, digits, _ and - (got $OUT_TAG)" >&2; exit 1 ;;
         esac
         tag=${OUT_TAG:+_$OUT_TAG}
-        on_val() { export EVAL_SETS="validation:$CLOTHO_DATA/val.csv:val" DECODE_OUT=$RUN_DIR/style_prior_clotho_${VARIANT}_val$tag; }
-        on_test() { export EVAL_SETS="evaluation:$CLOTHO_DATA/test.csv:test" DECODE_OUT=$RUN_DIR/style_prior_clotho_$VARIANT$tag; }
+        on_val() { export EVAL_SETS="validation:$CLOTHO_DATA/val.csv:val" DECODE_OUT=$RUN_DIR/style_prior_clotho_${VARIANT}${ds}_val$tag; }
+        on_test() { export EVAL_SETS="evaluation:$CLOTHO_DATA/test.csv:test" DECODE_OUT=$RUN_DIR/style_prior_clotho_$VARIANT$ds$tag; }
+        tuned_default=${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/clotho_tuned_$VARIANT${RETRIEVER:+_kr-$RETRIEVER}.json
         unset BY_STYLE
         case $job in
             clotho-tune)    # the grid the setting is picked from, on validation
                 SPLIT=val; on_val
-                TARGETS=${TARGETS:-clotho} PRIORS=${PRIORS:-none lm} A=${A:-0.3 0.6} B=${B:-0.3 0.6 0.9 1.2}
-                PUSH=${PUSH-0 -1 -2} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4} ;;
+                if [ "$RUN_K" -gt 0 ]; then     # stage 3's grid, fixed in its plan (64 settings)
+                    TARGETS=${TARGETS:-clotho} PRIORS=${PRIORS:-none lm} A=${A:-0.3 0.6 0.9} B=${B:-0.3 0.6 0.9 1.2}
+                    PUSH=${PUSH-0 -1 -2 -3} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4}
+                    [[ " $* " == *" --time"* ]] || time=16:00:00
+                else
+                    TARGETS=${TARGETS:-clotho} PRIORS=${PRIORS:-none lm} A=${A:-0.3 0.6} B=${B:-0.3 0.6 0.9 1.2}
+                    PUSH=${PUSH-0 -1 -2} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4}
+                fi ;;
             clotho-confirm) # the picks, on evaluation
                 stage=confirm SPLIT=test; on_test; export BY_STYLE=1
-                export TUNED=${TUNED:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/clotho_tuned_$VARIANT.json}
+                # A run with retrieval has nothing decoded on evaluation yet (stage 2's runs had plain decoding
+                # and the length control there from stage 1), and longer prompts: about twice the work.
+                if [ "$RUN_K" -gt 0 ]; then [[ " $* " == *" --time"* ]] || time=03:00:00; fi
+                export TUNED=${TUNED:-$tuned_default}
                 [ -f "$TUNED" ] || [ "${DRY_RUN:-0}" = 1 ] || {
                     echo "no $TUNED: pick the settings first (python -m style_prior.tune <validation results of every run> --output $TUNED)" >&2; exit 1; }
                 EOS_BIAS=${EOS_BIAS--1 -2 -3 -4} ;;
@@ -188,7 +251,8 @@ case $job in
                 case $SPLIT in
                     val) on_val; unset TUNED
                          [[ " $* " == *" --time"* ]] || echo "note: a validation folder holds about 70 settings; SPICE needs about 5 minutes each, so give --time=08:00:00" ;;
-                    test) on_test; export TUNED=${TUNED:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/clotho_tuned_$VARIANT.json} ;;
+                    test) on_test
+                          if [ "${DATASTORE:-}" = ac ]; then unset TUNED; else export TUNED=${TUNED:-$tuned_default}; fi ;;
                     *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
                 esac
                 export AAC_ENV=${AAC_ENV:-aacm} ;;
@@ -199,13 +263,22 @@ case $job in
                         on_val; TARGETS='' PRIORS='' EOS_BIAS='' plain_only=1 ;;
                     test)
                         on_test; export BY_STYLE=1
-                        TARGETS=${TARGETS:-clotho long} PRIORS=${PRIORS:-lm} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4} ;;
+                        if [ "${DATASTORE:-}" = ac ]; then      # stage 3's arm C: plain decoding only
+                            TARGETS='' PRIORS='' EOS_BIAS='' plain_only=1
+                        else
+                            TARGETS=${TARGETS:-clotho long} PRIORS=${PRIORS:-lm} EOS_BIAS=${EOS_BIAS--1 -2 -3 -4}
+                        fi ;;
                     *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
                 esac ;;
         esac
         for f in "$CLOTHO_DATA/$SPLIT.csv" "$DATASET_FEAT_DIR/clotho_$SPLIT.hdf5"; do
             [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run clotho-prepare first" >&2; exit 1; }
         done
+        if [ -n "${DATASET_CACHE_DIR:-}" ]; then
+            f=$DATASET_CACHE_DIR/retrieved_top4_ds-${DATASTORE}_$SPLIT.json
+            [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run style_prior/submit.sh retrieval-$RETRIEVER first" >&2; exit 1; }
+            SHOWN+="|DATASET_CACHE_DIR|DATASTORE|CONFIRM_ARGS"
+        fi
         SHOWN+="|DATASET|DATASET_FEAT_DIR|HOME_CHECK|DECODE_OUT|BY_STYLE"
         [ "$stage" != aac ] || SHOWN+="|AAC_ENV|TUNED"
         if [ "$stage" = confirm ] || [ "$stage" = fense ]; then
@@ -220,11 +293,12 @@ esac
 # Like FEAT_DIR, these are not taken from the shell: only the clotho jobs above set them.
 case $job in
     clotho-decode|clotho-tune|clotho-confirm|clotho-fense|clotho-aac) ;;
-    *) unset DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE ;;
+    *) unset DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS ;;
 esac
 [ "$stage" = confirm ] || [ "$stage" = aac ] || unset TUNED
 [ "$stage" = aac ] || unset AAC_ENV
 export STAGE=$stage RUN_DIR SCRATCH_RECAP
+fi
 export EVAL_SETS="${EVAL_SETS:-val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test}"
 if [ "$job" = lms ]; then
     export LMS="${LMS:-short long all}" BASE_LM=${BASE_LM:-gpt2} LM_EPOCHS=${LM_EPOCHS:-3}
