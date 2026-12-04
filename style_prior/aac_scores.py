@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -88,6 +89,30 @@ def score(preds: dict, metrics: tuple, evaluate, **options) -> tuple[dict, dict]
     return corpus, {clip: {name: values[i] for name, values in per_clip.items()} for i, clip in enumerate(clips)}
 
 
+def tolerate_java_build_names() -> bool:
+    """aac-metrics reads the Java version with packaging.Version, which refuses
+    the name conda-forge's Java gives itself ("11.0.33.1-internal"). Keep the
+    numbers, so the check still holds Java to versions 8 to 13. Returns whether
+    the check was found and wrapped."""
+    try:
+        from aac_metrics.utils import checks
+    except ImportError:
+        return False
+    original = getattr(checks, "_get_java_version", None)
+    if original is None:
+        return False
+    if getattr(original, "numbers_only", False):
+        return True
+
+    def numbers_only(java_path):
+        version = original(java_path)
+        found = re.match(r"\d+(?:\.\d+)*", str(version))
+        return found.group(0) if found else version
+    numbers_only.numbers_only = True
+    checks._get_java_version = numbers_only
+    return True
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description="Score style_prior results with aac-metrics.")
     p.add_argument("folders", nargs="+", help="Results folders of style_prior.decode")
@@ -106,6 +131,7 @@ def main(argv=None) -> None:
         raise SystemExit("aac_metrics is not installed here: run this in the environment made for it "
                          "(style_prior/README.md, \"Reference metrics\")")
     version = getattr(aac_metrics, "__version__", "unknown")
+    tolerate_java_build_names()
     metrics = tuple(args.metrics)
     options = {"device": args.device}
     if args.cache_path:

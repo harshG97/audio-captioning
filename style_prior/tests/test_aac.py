@@ -29,12 +29,19 @@ __version__ = "0.0-stand-in"
 CALLS = []
 
 
+def _check_java():
+    from aac_metrics.utils.checks import check_java_path
+    if not check_java_path("java"):
+        raise RuntimeError("Java must be 8 to 13")
+
+
 def _clean(text):
     return " ".join(str(text).lower().replace(".", " ").replace(",", " ").split())
 
 
 def evaluate(candidates, mult_references, preprocess=True, metrics="default", device="cpu", cache_path=None,
              java_path=None, verbose=0):
+    _check_java()
     CALLS.append({"n": len(candidates), "metrics": list(metrics), "device": device, "preprocess": preprocess})
     if os.environ.get("STAND_IN_LOG"):
         with open(os.environ["STAND_IN_LOG"], "a") as f:
@@ -63,16 +70,47 @@ def evaluate(candidates, mult_references, preprocess=True, metrics="default", de
 '''
 
 
+CHECKS = '''
+"""Stands in for aac_metrics.utils.checks: how the package reads and checks the Java version."""
+import os
+from packaging.version import Version
+
+
+def _get_java_version(java_path):
+    return os.environ.get("STAND_IN_JAVA", "11.0.33.1-internal")      # conda-forge's Java names itself so
+
+
+def _check_java_version(version_str, min_major, max_major):
+    version = Version(version_str)
+    if version.major == 1 and version.minor <= 8:      # Java 8 and older name themselves 1.8 and so on
+        version = Version(".".join(map(str, (version.minor, version.micro, 0))))
+    return Version(f"{min_major}.0.0") <= version < Version(f"{max_major + 1}.0.0")
+
+
+def check_java_path(java_path):
+    return _check_java_version(_get_java_version(str(java_path)), 8, 13)
+'''
+
+
+def write_stand_in(folder):
+    (folder / "aac_metrics" / "utils").mkdir(parents=True)
+    (folder / "aac_metrics" / "__init__.py").write_text(STAND_IN)
+    (folder / "aac_metrics" / "utils" / "__init__.py").write_text("")
+    (folder / "aac_metrics" / "utils" / "checks.py").write_text(CHECKS)
+
+
 @pytest.fixture
 def stand_in(tmp_path, monkeypatch):
     folder = tmp_path / "stand_in"
-    (folder / "aac_metrics").mkdir(parents=True)
-    (folder / "aac_metrics" / "__init__.py").write_text(STAND_IN)
+    write_stand_in(folder)
     monkeypatch.syspath_prepend(str(folder))
     monkeypatch.delitem(sys.modules, "aac_metrics", raising=False)
     module = importlib.import_module("aac_metrics")
+    for name in ("aac_metrics.utils", "aac_metrics.utils.checks"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
     yield module
-    sys.modules.pop("aac_metrics", None)
+    for name in ("aac_metrics", "aac_metrics.utils", "aac_metrics.utils.checks"):
+        sys.modules.pop(name, None)
 
 
 def results(run):
@@ -304,8 +342,7 @@ def test_the_cpu_job_scores_checks_and_confirms(tmp_path):
         tc.put(out / folder, "evaluation", stem, tc.captions(make))
     tuned = tc.tuned_file(tmp_path / "tuned.json")
     stand = tmp_path / "stand_in"
-    (stand / "aac_metrics").mkdir(parents=True)
-    (stand / "aac_metrics" / "__init__.py").write_text(STAND_IN)
+    write_stand_in(stand)
     env = dict(os.environ, DECODE_OUT=str(out), TUNED=tuned, SKIP_CONDA="1",
                PYTHONPATH=os.pathsep.join([str(stand), str(REPO), os.environ.get("PYTHONPATH", "")]),
                STAND_IN_LOG=str(tmp_path / "calls.jsonl"), AAC_ARGS="--device cpu")
@@ -366,3 +403,20 @@ def test_a_cider_that_differs_is_called_out(run, stand_in, monkeypatch):
     verdict = record["sets"]["test"]["verdict"]
     assert not verdict["cider_same"] and verdict["cider_max"] == pytest.approx(0.01)
     assert "THEY DIFFER; look at the tokenization" in aac_check.table(record)
+
+
+def test_a_java_that_names_itself_internal_passes_the_version_check(stand_in, monkeypatch):
+    from aac_metrics.utils import checks
+    from packaging.version import InvalidVersion
+    with pytest.raises(InvalidVersion):
+        checks.check_java_path("java")                              # what aac-metrics 0.5.5 did on PACE
+    assert aac_scores.tolerate_java_build_names() and aac_scores.tolerate_java_build_names()
+    assert checks._get_java_version("java") == "11.0.33.1" and checks.check_java_path("java")
+    for version, ok in (("1.8.0", True), ("13.0.2", True), ("17.0.9", False), ("21-internal", False)):
+        monkeypatch.setenv("STAND_IN_JAVA", version)
+        assert checks.check_java_path("java") is ok                 # still held to 8 to 13
+
+
+def test_without_the_check_module_nothing_is_wrapped(monkeypatch):
+    monkeypatch.setitem(sys.modules, "aac_metrics", None)
+    assert aac_scores.tolerate_java_build_names() is False
