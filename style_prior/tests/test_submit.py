@@ -404,3 +404,55 @@ def test_out_tag_gives_a_clotho_job_its_own_results_folder(scratch):
     for bad in ("a/b", "a b", "../x"):
         result = submit("clotho-confirm", scratch, RUN=RUN, VARIANT="first10", OUT_TAG=bad)
         assert result.returncode != 0 and "OUT_TAG takes letters, digits" in result.stderr
+
+
+# ---------- aac-metrics, on CPU ----------
+
+def test_clotho_aac_job_runs_on_cpu_with_its_own_script(scratch):
+    run = f"{scratch}/runs/{RUN}"
+    result = submit("clotho-aac", scratch, RUN=RUN, VARIANT="first10", OUT_TAG="a100", RECAP_GPU="h100")
+    assert settings(result) == {
+        "STAGE": "aac", "RUN_DIR": run, "DATASET": "clotho", "HOME_CHECK": "val:data/paper_split/val.csv:val",
+        "EVAL_SETS": f"evaluation:{scratch}/clotho/test.csv:test",
+        "DATASET_FEAT_DIR": f"{scratch}/features_beats_clotho_first10",
+        "DECODE_OUT": f"{run}/style_prior_clotho_first10_a100", "AAC_ENV": "aacm",
+        "TUNED": f"{scratch}/style_prior/clotho_tuned_first10.json"}
+    command = result.stdout.splitlines()[0]
+    assert "--gres" not in command and "--mem=32G" in command and "--cpus-per-task=8" in command
+    assert "--time=03:00:00" in command and command.endswith(" style_prior/phoenix_aac.sbatch")
+    got = settings(submit("clotho-aac", scratch, RUN=RUN, VARIANT="first10", AAC_ENV="aac2", TUNED="/t.json"))
+    assert (got["AAC_ENV"], got["TUNED"]) == ("aac2", "/t.json")
+
+
+def test_clotho_aac_on_validation_has_no_picks_and_asks_for_more_time(scratch):
+    result = submit("clotho-aac", scratch, RUN=RUN, VARIANT="first10", SPLIT="val", TUNED="/t.json")
+    got = settings(result)
+    assert got["DECODE_OUT"].endswith("/style_prior_clotho_first10_val") and "TUNED" not in got
+    assert "give --time=08:00:00" in result.stdout
+    longer = submit("clotho-aac", scratch, "--time=08:00:00", RUN=RUN, VARIANT="first10", SPLIT="val")
+    assert "give --time" not in longer.stdout
+
+
+def test_clotho_aac_needs_something_decoded(scratch):
+    clotho_files(scratch, "test")
+    result = submit("clotho-aac", scratch, RUN=RUN, VARIANT="first10", DRY_RUN=0)
+    assert result.returncode != 0 and "nothing is decoded there yet" in result.stderr
+
+
+def test_other_jobs_do_not_get_the_aac_settings(scratch):
+    got = settings(submit("clotho-fense", scratch, RUN=RUN, VARIANT="first10", AAC_ENV="aac2"))
+    assert "AAC_ENV" not in got and got["STAGE"] == "fense"
+    command = submit("clotho-confirm", scratch, RUN=RUN, VARIANT="first10").stdout.splitlines()[0]
+    assert "--gres=gpu:a100:1" in command and command.endswith("phoenix_style_prior.sbatch")
+
+
+def test_job_script_aac_says_what_it_will_do(scratch):
+    result = subprocess.run(["bash", "style_prior/phoenix_aac.sbatch"], capture_output=True, text=True, cwd=REPO_ROOT,
+                            env=dict(os.environ, DECODE_OUT="/run/style_prior_clotho_first10_a100", TUNED="/t.json",
+                                     DRY_RUN="1"))
+    assert result.returncode == 0, result.stderr
+    assert "results: /run/style_prior_clotho_first10_a100" in result.stdout and "picks: /t.json" in result.stdout
+    assert "environments: aacm (aac-metrics), audio (the captioner)" in result.stdout
+    missing = subprocess.run(["bash", "style_prior/phoenix_aac.sbatch"], capture_output=True, text=True, cwd=REPO_ROOT,
+                             env={k: v for k, v in os.environ.items() if k != "DECODE_OUT"})
+    assert missing.returncode != 0 and "set DECODE_OUT" in missing.stderr

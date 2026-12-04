@@ -217,7 +217,8 @@ def test_fense_gets_the_same_two_tables_when_every_setting_is_scored(results, tm
                        "the setting fixed before tuning": pytest.approx(0.54)}
     assert record["rule"]["fense_change"] == pytest.approx(0.08) and record["rule"]["fense_falls"] is False
     text = confirm.table(record)
-    assert "FENSE of the tuned fusion, minus" in text and "which is not a fall" in text and "not scored" not in text
+    assert "FENSE of the tuned fusion, minus" in text and "which is not a fall" in text
+    assert "FENSE: not scored" not in text and "SPIDEr-FL: not scored for every setting here" in text
     # The CIDEr part is what it was without FENSE.
     (results / "clotho" / "lm" / "fense_evaluation_a0.3_b0.3.json").unlink()
     without = confirm.analyse(str(results), tuned, resamples=300)

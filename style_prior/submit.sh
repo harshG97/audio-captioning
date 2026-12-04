@@ -16,6 +16,7 @@
 #   python -m style_prior.tune <val results of every run> --output <TUNED>     pick (no job; seconds)
 #   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-confirm    the picks on evaluation, with intervals
 #   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-fense      FENSE of what is decoded
+#   RUN=<run> VARIANT=first10 style_prior/submit.sh clotho-aac        aac-metrics on what is decoded (CPU)
 #
 # RUN is a finished run: its folder name under RUNS_DIR ($SCRATCH_RECAP/runs),
 # or a path. Cluster settings are the ones scripts/submit.sh uses
@@ -36,6 +37,8 @@
 #   clotho-confirm:  VARIANT  TUNED [$STYLE_DIR/clotho_tuned_<VARIANT>.json, written by style_prior.tune]
 #   clotho-fense:    VARIANT  SPLIT [test; val scores the validation results]
 #   FENSE_DIR [$STYLE_DIR/fense, the two FENSE models: python -m style_prior.fense --download --models_dir ...]
+#   clotho-aac:      VARIANT  SPLIT [test]  AAC_ENV [aacm, the environment with aac-metrics]
+#                    TUNED [as clotho-confirm; on test, confirm.txt is made again with the new metrics]
 #   OUT_TAG [none]: any clotho job writes to <results folder>_<OUT_TAG> instead, for a second copy of a run
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
 #   AFTER=<job id>   start only after that job ended well (decode after lms)
@@ -74,6 +77,9 @@ jobs:
             for CIDEr and FENSE. Once per run, after the pick.
   clotho-fense    FENSE of everything decoded in <run>/style_prior_clotho_<VARIANT>/
             (SPLIT=val: in ..._val/). Decodes nothing.
+  clotho-aac      on CPU: METEOR, SPICE, SPIDEr, SPIDEr-FL and the reference FENSE from
+            aac-metrics for everything decoded there, set against the project's own
+            CIDEr and FENSE (aac.txt), and confirm.txt again. Decodes nothing.
 USAGE
 }
 
@@ -94,6 +100,8 @@ case $job in
     clotho-tune) time=07:00:00 ;;
     clotho-confirm) time=01:30:00 ;;
     clotho-fense) time=00:30:00 ;;
+    # SPICE parses every caption and reference again for each setting: a few minutes each.
+    clotho-aac) time=03:00:00 ;;
     *) echo "unknown job: $job" >&2; usage >&2; exit 1 ;;
 esac
 
@@ -146,7 +154,7 @@ case $job in
         export BASE_LM=${BASE_LM:-gpt2} LM_EPOCHS=${LM_EPOCHS:-3}
         [[ $LM_EPOCHS =~ ^[1-9][0-9]*$ ]] || { echo "LM_EPOCHS must be a whole number of 1 or more (got $LM_EPOCHS)" >&2; exit 1; }
         SHOWN="STAGE|RUN_DIR|STYLE_DIR|CLOTHO_DIR|CLOTHO_DATA|BASE_LM|LM_EPOCHS" ;;
-    clotho-decode|clotho-tune|clotho-confirm|clotho-fense)
+    clotho-decode|clotho-tune|clotho-confirm|clotho-fense|clotho-aac)
         stage=decode
         VARIANT=${VARIANT:?set VARIANT to first10 or windows: the features to decode}
         case $VARIANT in first10|windows) ;; *) echo "VARIANT is first10 or windows (got $VARIANT)" >&2; exit 1 ;; esac
@@ -175,6 +183,15 @@ case $job in
             clotho-fense)
                 stage=fense SPLIT=${SPLIT:-test}
                 case $SPLIT in val) on_val ;; test) on_test ;; *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;; esac ;;
+            clotho-aac)     # on CPU, in two environments: its own job script
+                stage=aac script=style_prior/phoenix_aac.sbatch SPLIT=${SPLIT:-test}
+                case $SPLIT in
+                    val) on_val; unset TUNED
+                         [[ " $* " == *" --time"* ]] || echo "note: a validation folder holds about 70 settings; SPICE needs about 5 minutes each, so give --time=08:00:00" ;;
+                    test) on_test; export TUNED=${TUNED:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/clotho_tuned_$VARIANT.json} ;;
+                    *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
+                esac
+                export AAC_ENV=${AAC_ENV:-aacm} ;;
             *)
                 SPLIT=${SPLIT:-test}
                 case $SPLIT in
@@ -190,19 +207,23 @@ case $job in
             [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run clotho-prepare first" >&2; exit 1; }
         done
         SHOWN+="|DATASET|DATASET_FEAT_DIR|HOME_CHECK|DECODE_OUT|BY_STYLE"
-        if [ "$stage" != decode ]; then
+        [ "$stage" != aac ] || SHOWN+="|AAC_ENV|TUNED"
+        if [ "$stage" = confirm ] || [ "$stage" = fense ]; then
             export FENSE_DIR=${FENSE_DIR:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/fense}
             SHOWN+="|FENSE_DIR|TUNED"
-            [ -d "$DECODE_OUT" ] || [ "$stage" = confirm ] || [ "${DRY_RUN:-0}" = 1 ] || {
+        fi
+        if [ "$stage" = fense ] || [ "$stage" = aac ]; then
+            [ -d "$DECODE_OUT" ] || [ "${DRY_RUN:-0}" = 1 ] || {
                 echo "no $DECODE_OUT: nothing is decoded there yet" >&2; exit 1; }
         fi ;;
 esac
 # Like FEAT_DIR, these are not taken from the shell: only the clotho jobs above set them.
 case $job in
-    clotho-decode|clotho-tune|clotho-confirm|clotho-fense) ;;
+    clotho-decode|clotho-tune|clotho-confirm|clotho-fense|clotho-aac) ;;
     *) unset DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE ;;
 esac
-[ "$stage" = confirm ] || unset TUNED
+[ "$stage" = confirm ] || [ "$stage" = aac ] || unset TUNED
+[ "$stage" = aac ] || unset AAC_ENV
 export STAGE=$stage RUN_DIR SCRATCH_RECAP
 export EVAL_SETS="${EVAL_SETS:-val:data/paper_split/val.csv:val test:data/paper_split/test.csv:test}"
 if [ "$job" = lms ]; then
@@ -249,6 +270,10 @@ fi
 
 args=(--account="$RECAP_ACCOUNT" --qos="$QOS" --gres="gpu:$GPU:1"
       --cpus-per-task="$CPUS" --mem="$MEM" --time="$time" --job-name="recap-style-$job")
+if [ "$stage" = aac ]; then     # no GPU: Java and two small models on CPU
+    args=(--account="$RECAP_ACCOUNT" --qos="$QOS" --cpus-per-task=8 --mem=32G --time="$time"
+          --job-name="recap-style-$job")
+fi
 if [ -n "${AFTER:-}" ]; then
     [[ $AFTER =~ ^[0-9]+$ ]] || { echo "AFTER must be a job id (got $AFTER)" >&2; exit 1; }
     args+=(--dependency="afterok:$AFTER")

@@ -6,8 +6,9 @@ The folder is what style_prior.decode wrote for one run on the evaluation
 set, after the picks of style_prior.tune were decoded there (submit.sh
 clotho-confirm does both). Nothing is decoded here.
 
-Two tables, for CIDEr and, where style_prior.fense has scored the captions,
-for FENSE:
+Two tables per metric: CIDEr; FENSE, where style_prior.fense has scored the
+captions; and SPICE, METEOR, SPIDEr and SPIDEr-FL, where style_prior.aac_scores
+has (from aac-metrics, the package the DCASE challenge uses):
 
   * every pick, plain decoding and the tuned length control, with the change
     against plain decoding and against the length control at the same mean
@@ -44,11 +45,13 @@ from typing import Optional
 
 import numpy as np
 
-from style_prior import by_style, fense
+from style_prior import aac_check, by_style, fense
 from style_prior.by_style import SAME_CIDER, group_rows, interval, signed
 from style_prior.summarize import fmt, fusion_stem, load, set_names, settings
 from style_prior.tune import PICK_LABELS, describe, set_line
 
+METRICS = ("cider", "fense") + tuple(metric for metric, _ in aac_check.EXTRA)   # cider, fense first: their draws stay as they were
+METRIC_NAMES = {"cider": "CIDEr", "fense": "FENSE", **dict(aac_check.EXTRA)}
 ROUNDING = 1e-9     # a difference of means that is the bar itself must not miss it by floating point
 VERSUS = (("no_prior", "the pick without a prior"), ("no_push", "the pick without a length push"),
           ("untuned", "the setting fixed before tuning"))
@@ -115,8 +118,10 @@ def analyse(folder: str, tuned_path: str, set_name: Optional[str] = None, resamp
                 raise SystemExit(f"{preds_path}: the per-clip CIDEr averages {cider.mean():.6f}, but "
                                  f"{metrics_path.name} says {kept:.6f}; nothing is reported")
         parts = fense.stored(where, set_name, stem, preds)
+        aac = aac_check.stored(where, set_name, stem, preds)
         scored.append({"kind": kind, "label": label, "roles": roles, "cider": cider, "words": words,
-                       "fense": fense.fense_of(*parts) if parts else None})
+                       "fense": fense.fense_of(*parts) if parts else None,
+                       **{metric: (aac[0].get(metric) if aac else None) for metric, _ in aac_check.EXTRA}})
     if eos_bias == 0:
         scored[0]["roles"].append("tuned length control")   # the control's best point is plain decoding itself
     role = {name: s for s in scored for name in s["roles"]}
@@ -125,7 +130,7 @@ def analyse(folder: str, tuned_path: str, set_name: Optional[str] = None, resamp
     record = {"run": out.parent.name, "folder": str(out), "set": set_name, "n_clips": n, "resamples": resamples,
               "seed": seed, "tuned": str(tuned_path), "chosen_on": tuned["set"], "made": tuned.get("made"),
               "go": go, "stop": stop, "metrics": {}}
-    for index, metric in enumerate(("cider", "fense")):
+    for index, metric in enumerate(METRICS):
         if any(s[metric] is None for s in scored):
             continue
         rng = np.random.default_rng([seed, index])
@@ -162,7 +167,7 @@ def table(record: dict) -> str:
     lines = [record["run"], f"{record['set']}: {record['n_clips']} clips",
              f"settings picked on {record['chosen_on']} ({record['tuned']}, made {record['made']})",
              f"95% intervals: paired bootstrap over clips, {record['resamples']} resamples"]
-    names = {"cider": "CIDEr", "fense": "FENSE"}
+    names = METRIC_NAMES
     for metric, result in record["metrics"].items():
         rows = result["rows"]
         marks = [", ".join(PICK_LABELS.get(r, r) for r in row["roles"]) for row in rows]
@@ -185,6 +190,8 @@ def table(record: dict) -> str:
                     for a in result["tuned_against"])]
     if "fense" not in record["metrics"]:
         lines += ["", "FENSE: not scored for every setting here (python -m style_prior.fense, or submit.sh clotho-fense)"]
+    if not any(metric in record["metrics"] for metric, _ in aac_check.EXTRA):
+        lines += ["", "SPICE, METEOR, SPIDEr, SPIDEr-FL: not scored for every setting here (submit.sh clotho-aac)"]
     rule = record["rule"]
     if rule["go"]:
         verdict = f"reaches the bar for going on (at least {signed(record['go'])}, interval clear of zero)"

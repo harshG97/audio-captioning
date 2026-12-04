@@ -250,6 +250,56 @@ self-check runs before anything is scored. The numbers have not been compared
 with the reference package on the same captions; do that before quoting FENSE
 against other papers.
 
+## Reference metrics
+
+The standard audio-captioning metrics (METEOR, SPICE, SPIDEr, SPIDEr-FL) and
+the reference FENSE come from `aac-metrics`, the package the DCASE challenge
+scores with. It lives in its own conda environment, because installing it next
+to the captioner would change numpy there. Nothing is decoded: it scores the
+caption files a results folder already holds, on CPU.
+
+Once, on a login node (it downloads Java tools and models, about 1.5 GB):
+
+```bash
+module load anaconda3
+conda create -y -n aacm -c conda-forge python=3.11 openjdk=11     # aac-metrics wants Java 8 to 13
+conda activate aacm
+pip install torch --index-url https://download.pytorch.org/whl/cpu  # the CPU build is enough, and small
+pip install aac-metrics
+aac-metrics-download
+cd ~/projects/audio-captioning
+python -m style_prior.aac_scores ~/scratch/recap/runs/<run>/style_prior_clotho_first10_a100 --limit 20   # a try; writes nothing
+conda deactivate
+```
+
+Then, per results folder, from the captioner's environment:
+
+```bash
+RUN=<run> VARIANT=first10 OUT_TAG=a100 style_prior/submit.sh clotho-aac
+```
+
+The job (no GPU, 8 CPUs) runs three things:
+
+1. `aac_scores.py`, in the `aacm` environment: every caption file not scored
+   yet goes through `aac_metrics.evaluate` with its PTB tokenization, and the
+   corpus value and the per-clip values land in `aac_<set>[_<setting>].json`
+   next to the captions. SPICE parses every caption again for each setting,
+   which is most of the time: a few minutes per setting.
+2. `aac_check.py`, back in the captioner's environment, writes `aac.txt`:
+   - **agreement**: the project's CIDEr against the package's CIDEr-D, and the
+     project's FENSE (the port in `fense.py`) against the package's, for every
+     setting; with the largest difference on one clip and how many clips the
+     two disagree about a fluency error. If they agree, the project's numbers
+     are the standard ones;
+   - **tables** for SPICE, METEOR, SPIDEr and SPIDEr-FL, with the change
+     against plain decoding and against the length control at the same
+     caption length, as for CIDEr and FENSE.
+3. On the evaluation set, `confirm.py` again: `confirm.txt` then has the same
+   two tables for each new metric. The rule's lines do not change.
+
+Download the models in the same kind of shell the job is submitted from: the
+job inherits its Hugging Face cache location (`HF_HOME`) from it.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -294,7 +344,7 @@ against other papers.
 * The weights are fixed per run. Weights that adapt per step belong to a
   later phase.
 * FENSE here is a port, not the reference package (see "Tuning and
-  confirming").
+  confirming"); `aac_check.py` compares the two (see "Reference metrics").
 
 ## Files
 
@@ -312,6 +362,8 @@ against other papers.
 | `tune.py` | pick the fusion setting, and the length control's best point, on validation |
 | `confirm.py` | the picks on the evaluation set against what they have to beat, and the rule |
 | `fense.py` | FENSE of decoded captions, with the same intervals |
+| `aac_scores.py` | METEOR, SPICE, SPIDEr, SPIDEr-FL and FENSE from aac-metrics, in its own environment |
+| `aac_check.py` | those set against the project's CIDEr and FENSE, and their tables |
 | `clotho_captions.py` | Clotho's caption files, one row per caption, in the captioner's form |
 | `clotho_features.py` | BEATs features of long clips, checked against the run's own features |
 | `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
