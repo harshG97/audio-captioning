@@ -24,8 +24,9 @@
 #               they have to beat (style_prior/confirm.py).
 # STAGE=fense   FENSE of everything decoded in the results folder. Decodes nothing.
 #
-# Another dataset (submit.sh clotho-decode): DATASET, DATASET_FEAT_DIR and
-# HOME_CHECK are handed to decode.py, the results go to DECODE_OUT, and
+# Another dataset (submit.sh clotho-decode, or ac-* for a captioner trained on
+# Clotho): DATASET, DATASET_FEAT_DIR and HOME_CHECK are handed to decode.py
+# whenever DATASET_FEAT_DIR is set, the results go to DECODE_OUT, and
 # BY_STYLE=1 adds the table with intervals (style_prior/by_style.py). A run
 # with retrieved captions also gets DATASET_CACHE_DIR and DATASTORE, and
 # CONFIRM_ARGS sets the rule confirm.py reads (stage 3's).
@@ -82,7 +83,7 @@ echo "run: $RUN_DIR"
 echo "style sets and language models: $STYLE_DIR"
 RESULTS=${DECODE_OUT:-$RUN_DIR/style_prior}
 other_dataset() {
-    [ "${DATASET:-audiocaps}" = audiocaps ] || echo "dataset: $DATASET  features: ${DATASET_FEAT_DIR:-}  results: ${DECODE_OUT:-}"
+    [ -z "${DATASET_FEAT_DIR:-}" ] || echo "dataset: ${DATASET:-}  features: $DATASET_FEAT_DIR  results: ${DECODE_OUT:-}"
     [ -z "${DATASET_CACHE_DIR:-}" ] || echo "retrieval: ${DATASET_CACHE_DIR}, datastore ds-${DATASTORE:-}"
 }
 need_lm() {
@@ -193,8 +194,8 @@ BIAS_ARGS=()
 SPICE_ARGS=()
 [ "${SKIP_SPICE:-1}" = 1 ] || SPICE_ARGS=(--spice)
 DATASET_ARGS=()
-if [ "${DATASET:-audiocaps}" != audiocaps ]; then
-    DATASET_ARGS=(--dataset "$DATASET" --dataset_feat_dir "${DATASET_FEAT_DIR:?set DATASET_FEAT_DIR}"
+if [ -n "${DATASET_FEAT_DIR:-}" ]; then
+    DATASET_ARGS=(--dataset "${DATASET:?set DATASET}" --dataset_feat_dir "$DATASET_FEAT_DIR"
                   --home_check "${HOME_CHECK:?set HOME_CHECK}")
     if [ -n "${DATASET_CACHE_DIR:-}" ]; then
         DATASET_ARGS+=(--dataset_cache_dir "$DATASET_CACHE_DIR" --datastore "${DATASTORE:?set DATASTORE}")

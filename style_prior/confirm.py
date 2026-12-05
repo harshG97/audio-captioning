@@ -51,7 +51,7 @@ import numpy as np
 from style_prior import aac_check, by_style, fense
 from style_prior.by_style import SAME_CIDER, group_rows, interval, signed
 from style_prior.summarize import fmt, fusion_stem, load, set_names, settings
-from style_prior.tune import PICK_LABELS, describe, retrieval_of, set_line
+from style_prior.tune import PICK_LABELS, dataset_of, describe, retrieval_of, set_line
 
 METRICS = ("cider", "fense") + tuple(metric for metric, _ in aac_check.EXTRA)   # cider, fense first: their draws stay as they were
 METRIC_NAMES = {"cider": "CIDEr", "fense": "FENSE", **dict(aac_check.EXTRA)}
@@ -82,6 +82,10 @@ def analyse(folder: str, tuned_path: str, set_name: Optional[str] = None, resamp
         raise SystemExit(f"the picks in {tuned_path} were made on runs decoded with "
                          f"{tuned.get('retrieval') or 'no retrieval'}, but {out} was decoded with "
                          f"{retrieval_of(out) or 'no retrieval'}")
+    if "dataset" in tuned and tuned["dataset"] != dataset_of(out):       # picks made before stage 4 do not say
+        own = "the run's own dataset"
+        raise SystemExit(f"the picks in {tuned_path} were made on {tuned['dataset'] or own}, but "
+                         f"{out} was decoded on {dataset_of(out) or own}")
     if set_line(out, set_name).split("=", 1)[1] == tuned["set_spec"] or str(out) in tuned["folders"]:
         raise SystemExit(f"'{set_name}' in {out} is the set the picks were chosen on ({tuned['set_spec']}). "
                          "Confirming on it would show nothing: give the results on the evaluation set.")

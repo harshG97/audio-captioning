@@ -372,6 +372,72 @@ decoded on evaluation before it) reads stage 3's rule (`--go 0.02 --stop 0.01
 datastores, records the family in the picks, and `confirm.py` applies picks only
 to folders of that family.
 
+**The report** (login node or any CPU job, after every confirm; decodes nothing):
+
+    python -m style_prior.stage3_report --k0_tag a100     # or h200: the card K0's folders were decoded on
+
+It finds the arms by name (K0 `c_paper_k0_beats-medium_s<seed>`, KR-laion
+`a_paper_k3_beats-medium-official_s<seed>`, KR-drcap
+`a_paper_k3_beats-medium-drcap_s<seed>`, seeds 42 and 1), reads each family's
+rule from the runs' `confirm.json` (refusing one made with other picks or other
+bars, or whose gain the captions no longer give), and writes `report.txt` and
+`report.json` to `$STYLE_DIR/stage3_report_<VARIANT>`: the family verdicts
+(stacks, redundant, more seeds) and their reading together, B minus D' with the
+plan's bands, D minus C, C minus A, E and D against copying the top caption (F),
+KR-drcap minus KR-laion, the copy rates, how often a clip's own reference is
+retrieved, and the published numbers. What is not there yet is listed, not
+guessed. No caption goes into either file.
+
+## The other direction (stage 4)
+
+The plan and its rule are in the project doc `clotho-stage4-reverse-plan.md`.
+A captioner trained on Clotho with the K0 recipe, decoded on AudioCaps, with
+the two language models swapped: the target is `all` (AudioCaps training
+captions) and the prior is `clotho` (the captioner's own training captions).
+
+```bash
+# once: features of the development clips (first10), and the folder the training job reads
+RUN=c_paper_k0_beats-medium_s2 BEATS_CKPT=<the .pt of features_beats> style_prior/submit.sh clotho-trainset
+# per seed: the main project's training job, with the K0 recipe of RECIPE_FROM (default c_paper_k0_beats-medium_s2)
+RECAP_GPU=h200 SEED=42 style_prior/submit.sh clotho-train
+# per run: the grid on AudioCaps validation (495 clips), the pick, the picks on test (975 clips)
+RECAP_GPU=h200 RUN=c_clotho_k0_beats-medium_s42 style_prior/submit.sh ac-tune
+python -m style_prior.tune <run 1>/style_prior_audiocaps_val <run 2>/style_prior_audiocaps_val \
+    --output ~/scratch/recap/style_prior/audiocaps_tuned_first10.json
+RECAP_GPU=h200 RUN=c_clotho_k0_beats-medium_s42 style_prior/submit.sh ac-confirm
+RUN=c_clotho_k0_beats-medium_s42 style_prior/submit.sh ac-aac
+```
+
+**The training job is the main project's own** (`scripts/phoenix_train.sbatch`,
+unchanged). It reads one folder in AudioCaps' layout, and `clotho_run.py inputs`
+lays Clotho out in it (`~/scratch/recap/clotho_run_first10`): the three caption
+files with an `access_id` column (the clip id, so no AudioCaps column is
+needed), links named `audiocaps_<split>.hdf5` to the Clotho features, empty
+retrieval caches, the encoder records of `features_beats`, and `dataset.txt`,
+which says these are Clotho clips. It stops if a clip has no features, if a
+feature file holds other clips, if pandas would read an id back otherwise than
+it was written (a split of numbers only, or a name like `NA`), if a clip is in
+two splits, or if what is there already differs from what it would write.
+
+**The recipe is copied, not retyped.** `clotho-train` takes every setting that
+shapes training from `RECIPE_FROM`'s `settings.txt` (which must be the K0
+recipe with nothing extra), replaces the three folders and the seed, and sets
+the job's remaining options to their defaults, so nothing left in the shell
+reaches the run. Its dry run prints the `settings.txt` the run will get. The
+run is named `c_clotho_k0_beats-medium_s<seed>`, and the training job decodes
+Clotho validation and evaluation with it (`preds_val.json`, `preds_test.json`).
+
+**Decoding.** `run_settings.py` reads the run's dataset from `dataset.txt`, so
+`decode.py` takes AudioCaps as the other dataset (`--dataset audiocaps`, with
+`features_beats_full`, `AC_FEAT_DIR`). The AudioCaps features must have been made
+with the encoder that the Clotho features were checked against. The home check
+decodes the run's own Clotho validation set first. Results go to
+`<run>/style_prior_audiocaps_val/` and `<run>/style_prior_audiocaps/`. The grid
+(`ac-tune`, 10 hours) is the plan's: A 0.3 0.6 0.9, B 0.3 to 1.2, the push from +2
+to -3 and the length control from +2 to -4 (a positive value shortens). The
+rule `ac-confirm` reads is stage 2's. `tune.py` records the dataset a pick was
+made on, and `confirm.py` applies it only to folders of that dataset.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -435,12 +501,14 @@ to folders of that family.
 | `by_style.py` | the same results by the style of each clip's references, with intervals |
 | `tune.py` | pick the fusion setting, and the length control's best point, on validation |
 | `confirm.py` | the picks on the evaluation set against what they have to beat, and the rule |
+| `stage3_report.py` | stage 3: both retrieval families side by side, the verdicts, the other comparisons |
 | `fense.py` | FENSE of decoded captions, with the same intervals |
 | `aac_scores.py` | METEOR, SPICE, SPIDEr, SPIDEr-FL and FENSE from aac-metrics, in its own environment |
 | `aac_check.py` | those set against the project's CIDEr and FENSE, and their tables |
 | `clotho_captions.py` | Clotho's caption files, one row per caption, in the captioner's form |
 | `clotho_features.py` | BEATs features of long clips, checked against the run's own features |
 | `retrieve.py` | stage 3: the retrievers' checks, DRCap's training caches, the Clotho caches |
+| `clotho_run.py` | stage 4: the folder a captioner trained on Clotho reads, and its recipe |
 | `drcap_clap/` | DRCap's CLAP, rebuilt from SLAM-LLM's code (MIT) so its checkpoint loads strictly |
 | `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
 | `tests/` | `python -m pytest style_prior/tests -q` |

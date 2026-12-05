@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Optional
 
 RUN_FILES = ("model.safetensors", "config.json", "settings.txt")
+DATASETS = ("audiocaps", "clotho")     # as data.access_id.DATASETS; this module imports nothing from the project
+DATASET_FILE = "dataset.txt"           # in a run's features folder: the dataset its clips are from (default audiocaps)
 
 
 def read_settings(run_dir: str) -> dict[str, str]:
@@ -43,6 +45,8 @@ class RunInputs:
     labels_dir: Optional[str]
     train_csv: str
     notes: list[str] = field(default_factory=list)
+    dataset: str = "audiocaps"      # the dataset the run was trained and evaluated on
+
 
     def features(self, split: str) -> str:
         return f"{self.feat_dir}/audiocaps_{split}.hdf5"
@@ -65,6 +69,20 @@ class RunInputs:
     def record(self) -> dict[str, str]:
         return {"FEAT_DIR": self.feat_dir, "CACHE_DIR": self.cache_dir,
                 "LABELS_DIR": self.labels_dir or "", "TRAIN_CSV": self.train_csv}
+
+
+def dataset_of(feat_dir: str) -> str:
+    """The dataset a run's clips are from. A features folder made for Clotho
+    captioners (style_prior.clotho_run) says so in dataset.txt, whose first
+    word is the dataset; its files keep the names the training job reads
+    (audiocaps_<split>.hdf5). Every other folder holds AudioCaps clips."""
+    path = Path(feat_dir, DATASET_FILE)
+    if not path.is_file():
+        return "audiocaps"
+    words = path.read_text().split()
+    if not words or words[0] not in DATASETS:
+        raise SystemExit(f"{path} says {path.read_text().strip()!r}; its first word must be one of {DATASETS}")
+    return words[0]
 
 
 def _folder(what: str, given: Optional[str], recorded: str, run_dir: str, scratch: str, notes: list[str]) -> str:
@@ -123,7 +141,8 @@ def resolve(run_dir: str, scratch: Optional[str] = None, feat_dir: Optional[str]
     train_csv = train_csv_of(run_dir, train_csv)
     return RunInputs(run_dir=run_dir, k=int(s["K"]), cache_k=int(s["CACHE_K"]),
                      cache_variant=s.get("CACHE_VARIANT", ""), labels=int(labels), feat_dir=feat,
-                     cache_dir=cache, labels_dir=lab_dir, train_csv=train_csv, notes=notes)
+                     cache_dir=cache, labels_dir=lab_dir, train_csv=train_csv, notes=notes,
+                     dataset=dataset_of(feat))
 
 
 def main(argv=None) -> None:

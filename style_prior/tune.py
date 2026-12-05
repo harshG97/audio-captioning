@@ -53,6 +53,15 @@ def retrieval_of(out: Path) -> dict:
     return found
 
 
+def dataset_of(out: Path) -> str:
+    """The dataset a results folder was decoded on, when it is not the run's own ('' when it is)."""
+    for line in (out / "inputs.txt").read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key == "DATASET":
+            return value
+    return ""
+
+
 def read_folder(out: Path, name: str) -> dict:
     """{(kind, folder relative to the results, stem): {"label", "cider", "words"}} for one results folder."""
     found = {}
@@ -96,6 +105,12 @@ def choose(folders: list[str], set_name: Optional[str] = None, target: Optional[
         if retrieval_of(out) != family:
             raise SystemExit(f"the folders were not decoded with the same retriever and datastore:\n"
                              f"  {outs[0]}: {family or 'no retrieval'}\n  {out}: {retrieval_of(out) or 'no retrieval'}")
+
+    dataset = dataset_of(outs[0])
+    for out in outs[1:]:
+        if dataset_of(out) != dataset:
+            raise SystemExit(f"the folders were decoded on different datasets: {outs[0]}: {dataset or 'its own'}, "
+                             f"{out}: {dataset_of(out) or 'its own'}")
 
     per_folder = [read_folder(out, set_name) for out in outs]
     keys = list(dict.fromkeys(k for found in per_folder for k in found))
@@ -168,6 +183,11 @@ def choose(folders: list[str], set_name: Optional[str] = None, target: Optional[
         notes.append(f"the tuned b ({fmt(tuned['b'])}) is the largest tried: {again}")
     if tuned["prior"] != "none" and len(grid["a"]) > 1 and tuned["a"] == grid["a"][-1]:
         notes.append(f"the tuned a ({fmt(tuned['a'])}) is the largest tried: {again}")
+    below = "add smaller values and run the tuning job again (it decodes only what is new) before confirming"
+    if len(grid["b"]) > 1 and tuned["b"] == grid["b"][0]:
+        notes.append(f"the tuned b ({fmt(tuned['b'])}) is the smallest tried: {below}")
+    if tuned["prior"] != "none" and len(grid["a"]) > 1 and tuned["a"] == grid["a"][0]:
+        notes.append(f"the tuned a ({fmt(tuned['a'])}) is the smallest tried: {below}")
     if len(grid["push"]) > 1 and tuned["push"] in (grid["push"][0], grid["push"][-1]) and tuned["push"] != 0:
         notes.append(f"the tuned push ({fmt(tuned['push'])}) is the strongest tried: {again}")
     if len(grid["eos_bias"]) > 1 and length["eos_bias"] in (grid["eos_bias"][0], grid["eos_bias"][-1]) \
@@ -182,7 +202,8 @@ def choose(folders: list[str], set_name: Optional[str] = None, target: Optional[
     return {"made": time.strftime("%Y-%m-%d %H:%M:%S"), "set": set_name, "set_spec": spec.split("=", 1)[1],
             "folders": [str(o) for o in outs], "target": target, "chosen_by": "CIDEr averaged over the folders",
             "picks": picks, "length": length, "plain": plain, "grid": grid, "notes": notes,
-            "ranking": sorted(fusion, key=lambda f: -f["mean_cider"]), **({"retrieval": family} if family else {})}
+            "ranking": sorted(fusion, key=lambda f: -f["mean_cider"]), **({"retrieval": family} if family else {}),
+            **({"dataset": dataset} if dataset else {})}
 
 
 def same_picks(a: dict, b: dict) -> bool:

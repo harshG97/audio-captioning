@@ -19,11 +19,14 @@ Order of work, each step skipped when its result is already there:
   4. fusion    every target LM x prior x a x b x length push (--push; 0 is
                no push, and the only value unless others are given).
 
-Another dataset (--dataset clotho): the run's captioner on clips of a dataset
-it was not trained on. There are no captions of the run's own to compare
+Another dataset (--dataset clotho for a run trained on AudioCaps, --dataset
+audiocaps for one trained on Clotho): the run's captioner on clips of a
+dataset it was not trained on. There are no captions of the run's own to compare
 with, so the inputs are checked in two other ways. The features come from
 style_prior.clotho_features, which proves its encoder against the features
-the run was trained on. And before anything is decoded here, one of the run's
+the run was trained on (style_prior.clotho_run checks the Clotho features a
+Clotho captioner is trained on in the same way). And before anything is
+decoded here, one of the run's
 own evaluation sets (--home_check) is decoded plain and must give the run's
 own captions, as in step 1. Runs with sound labels are not taken, and the
 results need a folder of their own (--output_dir).
@@ -80,7 +83,7 @@ NUM_BEAMS = 3
 MAX_NEW_TOKENS = 60
 LENGTH_PENALTY = 0.0
 MAX_PROMPT_LENGTH = 126
-DATASET = "audiocaps"       # the dataset the runs were trained and evaluated on
+DATASET = "audiocaps"       # the dataset a run was trained and evaluated on, unless its features folder says otherwise
 DEFAULT_SETS = ["val:data/paper_split/val.csv:val", "test:data/paper_split/test.csv:test"]
 MAX_DIFFERENT = 0.05        # share of clips whose base caption may differ from the run's own
 PRIORS = ("none", "zero", "lm")
@@ -111,8 +114,9 @@ def parse_sets(specs: list[str]) -> list[tuple[str, str, str]]:
 @dataclass
 class OtherDataset:
     """Clips of a dataset the run was not trained on, with features made for
-    them by style_prior.clotho_features, and, for a run with retrieval, caches
-    made for them by style_prior.retrieve."""
+    them by style_prior.clotho_features (Clotho clips) or by the feature job
+    (AudioCaps clips, for a Clotho captioner), and, for a run with retrieval,
+    caches made for them by style_prior.retrieve."""
     name: str
     feat_dir: str
     cache_dir: Optional[str] = None
@@ -130,11 +134,14 @@ class OtherDataset:
         return f"{self.cache_dir}/retrieved_top{self.cache_k}_ds-{self.datastore}_{split}.json"
 
     def encoder(self) -> str:
-        """What the features folder says it was made with."""
-        path = Path(self.feat_dir, "features.txt")
-        if not path.is_file():
-            raise SystemExit(f"{self.feat_dir} has no features.txt: not a folder made by style_prior.clotho_features")
-        return path.read_text().strip()
+        """What the features folder says it was made with: features.txt (style_prior.clotho_features,
+        with the variant), or encoder.txt (the feature job, whole 10 s clips)."""
+        for name in ("features.txt", "encoder.txt"):
+            path = Path(self.feat_dir, name)
+            if path.is_file():
+                return path.read_text().strip()
+        raise SystemExit(f"{self.feat_dir} has no features.txt (style_prior.clotho_features) and no encoder.txt "
+                         "(the feature job), so what made its features is unknown")
 
     def require_encoder_of(self, home_feat_dir: str) -> None:
         """These features were checked against one features folder when they
@@ -144,7 +151,7 @@ class OtherDataset:
             raise SystemExit(f"{home_feat_dir} (the run's features) has no encoder.txt, so it cannot be told "
                              f"whether {self.feat_dir} was made with the same encoder")
         home = path.read_text().strip()
-        if not self.encoder().startswith(home + " variant="):
+        if self.encoder() != home and not self.encoder().startswith(home + " variant="):
             raise SystemExit(f"{self.feat_dir} was made with '{self.encoder()}', but the run was trained on "
                              f"features made with '{home}'")
 
@@ -188,7 +195,7 @@ class Captioner:
         decoding). With `other`, the clips are another dataset's: their
         features come from its folder, and nothing is retrieved for them.
         """
-        df = build_access_id_column(pd.read_csv(csv_path), other.name if other else DATASET)
+        df = build_access_id_column(pd.read_csv(csv_path), other.name if other else self.inputs.dataset)
         if "caption" not in df.columns:
             raise SystemExit(f"{csv_path} has no 'caption' column")
         references: dict[str, list[str]] = {}
@@ -380,9 +387,9 @@ def main(argv=None) -> None:
                    help="Length push inside the fusion: values added to the fused score of ending the "
                         "caption, together with the language models (0: none)")
     p.add_argument("--output_dir", default=None, help="Default: <run>/style_prior")
-    p.add_argument("--dataset", default=DATASET, choices=DATASETS,
-                   help="The dataset of --sets. Another one than the run's own needs --dataset_feat_dir, "
-                        "--home_check and --output_dir.")
+    p.add_argument("--dataset", default=None, choices=DATASETS,
+                   help="The dataset of --sets [the run's own]. Another one than the run's own needs "
+                        "--dataset_feat_dir, --home_check and --output_dir.")
     p.add_argument("--dataset_feat_dir", default=None,
                    help="Features of that other dataset, made by style_prior.clotho_features")
     p.add_argument("--dataset_cache_dir", default=None,
@@ -429,16 +436,20 @@ def main(argv=None) -> None:
     for note in inputs.notes:
         print("note:", note)
     other = home = None
-    if args.dataset != DATASET:
+    dataset = args.dataset or inputs.dataset
+    if args.dataset_feat_dir and dataset == inputs.dataset:
+        raise SystemExit(f"--dataset_feat_dir is for another dataset than the run's own, but {inputs.run_dir} was "
+                         f"trained on {inputs.dataset} and --dataset is {dataset}")
+    if dataset != inputs.dataset:
         for option in ("dataset_feat_dir", "home_check", "output_dir"):
             if not getattr(args, option):
-                raise SystemExit(f"--dataset {args.dataset} is not the run's own dataset: it needs --{option}")
-        other = OtherDataset(args.dataset, args.dataset_feat_dir.rstrip("/"))
+                raise SystemExit(f"--dataset {dataset} is not the run's own dataset: it needs --{option}")
+        other = OtherDataset(dataset, args.dataset_feat_dir.rstrip("/"))
         other.require_encoder_of(inputs.feat_dir)
         if inputs.k > 0:
             if not (args.dataset_cache_dir and args.datastore):
                 raise SystemExit(f"{inputs.run_dir} was trained with {inputs.k} retrieved captions in its prompt: "
-                                 f"decoding {args.dataset} needs --dataset_cache_dir and --datastore")
+                                 f"decoding {dataset} needs --dataset_cache_dir and --datastore")
             if inputs.cache_variant:
                 raise SystemExit(f"{inputs.run_dir} was trained on '{inputs.cache_variant}' caches; style_prior.retrieve "
                                  "makes plain top-k caches only")
@@ -448,7 +459,7 @@ def main(argv=None) -> None:
                 raise SystemExit(f"{args.dataset_cache_dir} was made with retriever '{their_retriever}', but the run was "
                                  f"trained on caches made with '{home_retriever}' ({inputs.cache_dir}). A captioner is "
                                  "decoded only with its own retriever.")
-            other = OtherDataset(args.dataset, args.dataset_feat_dir.rstrip("/"),
+            other = OtherDataset(dataset, args.dataset_feat_dir.rstrip("/"),
                                  args.dataset_cache_dir.rstrip("/"), args.datastore, inputs.cache_k)
         elif args.dataset_cache_dir or args.datastore:
             raise SystemExit(f"{inputs.run_dir} was trained without retrieval: --dataset_cache_dir and --datastore "
@@ -458,7 +469,7 @@ def main(argv=None) -> None:
             raise SystemExit(f"{inputs.run_dir} has no preds_{home[0]}.json to check plain decoding against")
         if Path(args.output_dir).resolve() == Path(inputs.run_dir, "style_prior").resolve():
             raise SystemExit(f"{args.output_dir} holds the results on the run's own dataset; give "
-                             f"{args.dataset} its own --output_dir")
+                             f"{dataset} its own --output_dir")
     elif args.dataset_feat_dir or args.home_check or args.dataset_cache_dir or args.datastore:
         raise SystemExit("--dataset_feat_dir, --home_check, --dataset_cache_dir and --datastore go with a --dataset "
                          "other than the run's own")

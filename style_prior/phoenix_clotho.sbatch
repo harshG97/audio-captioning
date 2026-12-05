@@ -6,6 +6,7 @@
 # Submit through style_prior/submit.sh (from the repo root):
 #   RUN=<run> BEATS_CKPT=<.pt> style_prior/submit.sh clotho-prepare
 #   RUN=<run> style_prior/submit.sh clotho-lm
+#   RUN=<run> BEATS_CKPT=<.pt> style_prior/submit.sh clotho-trainset   (stage 4)
 #
 # STAGE=prepare  writes Clotho's caption files in the project's form to
 #                CLOTHO_DATA, then BEATs features of the validation and
@@ -13,6 +14,11 @@
 #                ${CLOTHO_FEAT_ROOT}_<variant>/. The run names the features it
 #                was trained on; before features are written, clips of the
 #                run's own dataset are encoded again and must match them.
+#                SPLITS (default "val test") are the splits encoded; with
+#                train among them (stage 4, submit.sh clotho-trainset) the
+#                development clips are encoded too, and RUN_INPUTS_ROOT
+#                gets the folder a captioner trained on Clotho reads,
+#                ${RUN_INPUTS_ROOT}_<variant>/ (style_prior/clotho_run.py).
 # STAGE=lm       trains the language model `clotho` on the development
 #                captions, next to the other language models in STYLE_DIR,
 #                and prints how well it and COMPARE_LMS fit the references.
@@ -39,11 +45,14 @@ STAGE=${STAGE:?set STAGE to prepare or lm (style_prior/submit.sh sets it)}
 RUN_DIR=${RUN_DIR:?set RUN_DIR to a finished run folder (style_prior/submit.sh sets it from RUN)}
 RUN_DIR=${RUN_DIR%/}
 CLOTHO_DIR=${CLOTHO_DIR:-$PROJ/clotho}                  # the downloaded files: clotho_captions_*.csv, validation/, evaluation/
+CLOTHO_AUDIO_TRAIN=${CLOTHO_AUDIO_TRAIN:-$CLOTHO_DIR/development}  # prepare with SPLITS including train
 CLOTHO_AUDIO_VAL=${CLOTHO_AUDIO_VAL:-$CLOTHO_DIR/validation}    # prepare: the unpacked audio, if it is somewhere else
 CLOTHO_AUDIO_TEST=${CLOTHO_AUDIO_TEST:-$CLOTHO_DIR/evaluation}
 CLOTHO_DATA=${CLOTHO_DATA:-$SCRATCH_RECAP/clotho}       # the caption files in the project's form
 CLOTHO_FEAT_ROOT=${CLOTHO_FEAT_ROOT:-$SCRATCH_RECAP/features_beats_clotho}
 VARIANTS=${VARIANTS:-first10 windows}                   # prepare: how a long clip is shown to the captioner
+SPLITS=${SPLITS:-val test}                              # prepare: which splits get features
+RUN_INPUTS_ROOT=${RUN_INPUTS_ROOT:-$SCRATCH_RECAP/clotho_run}   # prepare with train: the training job's folder
 AUDIO_DIR=${AUDIO_DIR:-$PROJ/audiocaps_raw_audio}       # prepare: the run's own audio, for the encoder check
 CHECK_CSV=${CHECK_CSV:-data/paper_split/test.csv}       # prepare: clips of the run's own dataset to encode again
 CHECK_SPLIT=${CHECK_SPLIT:-test}
@@ -66,7 +75,11 @@ echo "clotho files: $CLOTHO_DIR"
 echo "caption files: $CLOTHO_DATA"
 if [ "$STAGE" = prepare ]; then
     BEATS_CKPT=${BEATS_CKPT:?set BEATS_CKPT to the BEATs .pt checkpoint the features of the run were made with}
-    echo "features: ${CLOTHO_FEAT_ROOT}_<variant> for: $VARIANTS"
+    for split in $SPLITS; do
+        case $split in train|val|test) ;; *) echo "SPLITS are train, val and test (got $split)" >&2; exit 1 ;; esac
+    done
+    echo "features: ${CLOTHO_FEAT_ROOT}_<variant> for: $VARIANTS, splits: $SPLITS"
+    [[ " $SPLITS " != *" train "* ]] || echo "inputs of a captioner trained on Clotho: ${RUN_INPUTS_ROOT}_<variant>"
     echo "checkpoint: $BEATS_CKPT"
     [ -f "$BEATS_CKPT" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "BEATS_CKPT=$BEATS_CKPT not found" >&2; exit 1; }
 else
@@ -103,9 +116,9 @@ if [ "$STAGE" = prepare ]; then
     HOME_FEAT_DIR=$(python -m style_prior.run_settings --run "$RUN_DIR" --show feat_dir)
     echo "the run's features: $HOME_FEAT_DIR"
     for variant in $VARIANTS; do
-        for split in val test; do
-            if [ "$split" = val ]; then audio=$CLOTHO_AUDIO_VAL; else audio=$CLOTHO_AUDIO_TEST; fi
-            [ -d "$audio" ] || { echo "no $audio (the unpacked $split audio; set CLOTHO_AUDIO_VAL / CLOTHO_AUDIO_TEST if it is elsewhere)" >&2; exit 1; }
+        for split in $SPLITS; do
+            case $split in train) audio=$CLOTHO_AUDIO_TRAIN ;; val) audio=$CLOTHO_AUDIO_VAL ;; test) audio=$CLOTHO_AUDIO_TEST ;; esac
+            [ -d "$audio" ] || { echo "no $audio (the unpacked $split audio; set CLOTHO_AUDIO_TRAIN / CLOTHO_AUDIO_VAL / CLOTHO_AUDIO_TEST if it is elsewhere)" >&2; exit 1; }
             echo "=== features $variant / $split  $(date +%T)"
             python -m style_prior.clotho_features --checkpoint "$BEATS_CKPT" --like "$HOME_FEAT_DIR" \
                 --audio_dir "$audio" --captions_csv "$CLOTHO_DATA/$split.csv" --split "$split" \
@@ -113,6 +126,11 @@ if [ "$STAGE" = prepare ]; then
                 --check_audio_dir "$AUDIO_DIR" --check_csv "$CHECK_CSV" --check_split "$CHECK_SPLIT" \
                 --num_workers "$WORKERS"
         done
+        if [[ " $SPLITS " == *" train "* ]]; then
+            echo "=== the inputs of a captioner trained on Clotho, $variant  $(date +%T)"
+            python -m style_prior.clotho_run inputs --clotho_data "$CLOTHO_DATA" --features "${CLOTHO_FEAT_ROOT}_$variant" \
+                --like "$HOME_FEAT_DIR" --output_dir "${RUN_INPUTS_ROOT}_$variant"
+        fi
     done
     echo "=== all done  $(date)"
     exit 0

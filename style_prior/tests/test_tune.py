@@ -110,6 +110,19 @@ def test_a_pick_at_the_edge_of_the_grid_is_pointed_out(tmp_path):
     assert any(n.startswith("the tuned a (0.6) is the largest tried") for n in notes)
 
 
+def test_a_pick_at_the_low_edge_of_the_weights_is_pointed_out(tmp_path):
+    """Stage 4's plan asks for widening at any edge; a and b can be too small as well as too large."""
+    record = tune.choose(folders(tmp_path))
+    assert not any("smallest tried" in n for n in record["notes"])
+    grid = {**GRID, ("clotho/lm", "a0.6_b0.6_eos-1"): (0.20, 0.20), ("clotho/lm", "a0.3_b0.3_eos1"): (0.33, 0.33)}
+    record = tune.choose(folders(tmp_path / "b", grid))
+    assert setting(record["picks"]["tuned"]) == ("lm", 0.3, 0.3, 1.0)
+    notes = record["notes"]
+    assert any(n.startswith("the tuned b (0.3) is the smallest tried: add smaller values") for n in notes)
+    assert any(n.startswith("the tuned a (0.3) is the smallest tried") for n in notes)
+    assert any(n.startswith("the tuned push (1) is the strongest tried") for n in notes)      # a push that shortens
+
+
 def test_picks_that_the_grid_does_not_hold_are_said_to_be_missing(tmp_path):
     grid = {key: value for key, value in GRID.items() if key[0] != "clotho/none" and key[1] != "a0.3_b0.3"}
     record = tune.choose(folders(tmp_path, grid))
