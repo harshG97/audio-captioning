@@ -38,6 +38,21 @@ Four commands. Each writes into one folder, records the retriever there
                 paper-split AudioCaps training captions. File names:
                 retrieved_top4_ds-<datastore>_<split>.json.
 
+Two more for stage 4, captioners trained on Clotho and decoded on AudioCaps
+(see the project doc clotho-stage4-reverse-plan.md). Both need the passed
+check of the retriever (--check_dir: where laion-check or drcap-check wrote it).
+  clotho-train  the training caches of a captioner trained on Clotho: top-4
+                Clotho development captions for every development clip (its
+                own captions excluded), and for every validation and
+                evaluation clip. File names retrieved_top4_<split>.json, as
+                the training job reads them, for the clips of
+                CLOTHO_DATA/<split>.csv, every one of which must have audio.
+  audiocaps-eval  the caches such a captioner is decoded with on AudioCaps:
+                top-4 for every clip of the full validation and test sets
+                (data/val.csv, data/test.csv), from ds-ac (the paper-split
+                AudioCaps training captions) and ds-clotho (the Clotho
+                development captions). File names as for clotho.
+
 How audio is read: each retriever as its own reference code reads it, with
 one change for LAION. laion: 48 kHz mono (librosa), as
 retrieval/precompute_audio_embeddings.py, but cut to the first 10 s first.
@@ -425,6 +440,57 @@ def require_check(out: Path, name: str) -> None:
         raise SystemExit(f"no passed {path}: run the check first")
 
 
+def check_of(retriever: str) -> str:
+    return {"laion": "check_laion.json", "drcap": "check_drcap.json"}[retriever]
+
+
+def cmd_clotho_train(args) -> None:
+    require_check(Path(args.check_dir), check_of(args.retriever))
+    out = Path(args.out_dir)
+    retriever = make_retriever(args)
+    claim_folder(out, retriever.identity)
+    manifest = read_manifest(out)
+    ds_csv = os.path.join(args.clotho_data, "train.csv")
+    ds_ids, ds_captions = datastore(ds_csv, "clotho")
+    d = text_embeddings(out, "ds-clotho", retriever, ds_csv, ds_captions)
+    for split, audio_dir in (("train", args.audio_train), ("val", args.audio_val), ("test", args.audio_test)):
+        name = f"retrieved_top{K}_{split}.json"
+        if (out / name).is_file() and name in manifest:
+            print(f"=== {name}: kept")
+            continue
+        csv = os.path.join(args.clotho_data, f"{split}.csv")
+        ids, paths = queries(csv, "clotho", audio_dir, require_all=True)
+        q = audio_embeddings(out, f"audio_clotho_{split}", retriever, csv, ids, paths)
+        cache = make_cache(ids, q, ds_ids, ds_captions, d, "train" if split == "train" else "eval")
+        save_cache(out, name, cache, manifest, {"queries": os.path.abspath(csv), "datastore": os.path.abspath(ds_csv),
+                                                "retriever": retriever.identity, "rule": retriever.rule})
+
+
+def cmd_audiocaps_eval(args) -> None:
+    require_check(Path(args.check_dir), check_of(args.retriever))
+    out = Path(args.out_dir)
+    retriever = make_retriever(args)
+    claim_folder(out, retriever.identity)
+    manifest = read_manifest(out)
+    stores = {"ac": args.ac_train_csv, "clotho": os.path.join(args.clotho_data, "train.csv")}
+    built = {}
+    for ds, csv in stores.items():
+        ds_ids, ds_captions = datastore(csv, DATASTORES[ds])
+        built[ds] = (ds_ids, ds_captions, text_embeddings(out, f"ds-{ds}", retriever, csv, ds_captions))
+    for split in ("val", "test"):
+        csv = os.path.join(args.ac_data, f"{split}.csv")
+        ids, paths = queries(csv, "audiocaps", args.audio_dir, require_all=True)
+        q = audio_embeddings(out, f"audio_audiocaps_{split}", retriever, csv, ids, paths)
+        for ds, (ds_ids, ds_captions, d) in built.items():
+            name = f"retrieved_top{K}_ds-{ds}_{split}.json"
+            if (out / name).is_file() and name in manifest:
+                print(f"=== {name}: kept")
+                continue
+            cache = make_cache(ids, q, ds_ids, ds_captions, d, "eval")
+            save_cache(out, name, cache, manifest, {"queries": os.path.abspath(csv), "datastore": os.path.abspath(stores[ds]),
+                                                    "retriever": retriever.identity, "rule": retriever.rule})
+
+
 def make_retriever(args):
     device = device_of(args.device)
     if args.retriever == "laion":
@@ -532,13 +598,29 @@ def main(argv=None) -> None:
     q.add_argument("--audio_test", required=True)
     q.add_argument("--ac_train_csv", default="data/paper_split/train.csv")
 
+    q = sub.add_parser("clotho-train")
+    common(q)
+    q.add_argument("--check_dir", required=True, help="Where the retriever's check was written (check_<retriever>.json)")
+    q.add_argument("--clotho_data", required=True, help="The caption files of clotho-prepare (train/val/test.csv)")
+    q.add_argument("--audio_train", required=True, help="Clotho development audio")
+    q.add_argument("--audio_val", required=True)
+    q.add_argument("--audio_test", required=True)
+
+    q = sub.add_parser("audiocaps-eval")
+    common(q)
+    q.add_argument("--check_dir", required=True, help="Where the retriever's check was written (check_<retriever>.json)")
+    q.add_argument("--clotho_data", required=True, help="The caption files of clotho-prepare (train.csv: ds-clotho)")
+    q.add_argument("--audio_dir", required=True, help="AudioCaps audio")
+    q.add_argument("--ac_data", default="data", help="The full AudioCaps sets: val.csv (495 clips), test.csv (975)")
+    q.add_argument("--ac_train_csv", default="data/paper_split/train.csv")
+
     args = p.parse_args(argv)
     if getattr(args, "retriever", None) == "drcap" or args.command == "drcap-check":
         for option in ("checkpoint", "text_dir"):
             if not getattr(args, option):
                 raise SystemExit(f"DRCap's CLAP needs --{option}")
     {"laion-check": cmd_laion_check, "drcap-check": cmd_drcap_check, "audiocaps": cmd_audiocaps,
-     "clotho": cmd_clotho}[args.command](args)
+     "clotho": cmd_clotho, "clotho-train": cmd_clotho_train, "audiocaps-eval": cmd_audiocaps_eval}[args.command](args)
 
 
 if __name__ == "__main__":

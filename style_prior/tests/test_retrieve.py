@@ -341,3 +341,87 @@ def test_drcap_training_caches_need_the_clips_of_the_laion_caches(world, monkeyp
 def test_drcap_needs_its_checkpoint_and_text(world):
     with pytest.raises(SystemExit, match="needs --checkpoint"):
         retrieve.main(clotho_args(world, "drcap", world["root"] / "x"))
+
+
+# ---------- stage 4: captioners trained on Clotho ----------
+
+def reverse_world(world, monkeypatch):
+    """A passed DRCap check, Clotho development audio, and the arguments both stage 4 commands share."""
+    monkeypatch.setattr(retrieve, "DRCapRetriever", StandInDRCap)
+    check = world["root"] / "clotho_retrieval_drcap"
+    retrieve.main(drcap_check_args(world, check, write_log(world["root"] / "log.txt", 100.0, 100.0)))
+    dev = world["root"] / "cl_dev"
+    wav(dev / "a.wav", "rain falls on a roof.")
+    wav(dev / "b.wav", "a dog barks loudly.")
+    common = ["--retriever", "drcap", "--checkpoint", "x.pt", "--text_dir", "t", "--check_dir", str(check),
+              "--clotho_data", str(world["clotho"])]
+    return check, dev, common
+
+
+def test_clotho_training_caches(world, monkeypatch):
+    check, dev, common = reverse_world(world, monkeypatch)
+    out = world["root"] / "clotho_run_drcap"
+    retrieve.main(["clotho-train", "--out_dir", str(out), *common, "--audio_train", str(dev),
+                   "--audio_val", str(world["cl_val"]), "--audio_test", str(world["cl_test"])])
+    train = json.loads((out / "retrieved_top4_train.json").read_text())
+    assert set(train) == {"a", "b"}
+    assert train["a"] == ["a dog barks loudly.", "dog barks."]                 # its own two captions left out
+    assert not set(train["b"]) & {"a dog barks loudly.", "dog barks."}
+    val = json.loads((out / "retrieved_top4_val.json").read_text())
+    assert set(val) == {"v one", "v2"} and val["v one"][0] in ("rain falls on a roof.", "heavy rain falls.")
+    assert set(json.loads((out / "retrieved_top4_test.json").read_text())) == {"t1", "t, 2"}
+    assert (out / "retriever.txt").read_text() == "drcap-clap sha256=abc\n"
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["retrieved_top4_train.json"]["datastore"] == str((world["clotho"] / "train.csv").resolve())
+
+    (dev / "b.wav").unlink()
+    with pytest.raises(SystemExit, match="1 of 2 clips of .*train.csv have no audio"):
+        retrieve.main(["clotho-train", "--out_dir", str(world["root"] / "other"), *common, "--audio_train", str(dev),
+                       "--audio_val", str(world["cl_val"]), "--audio_test", str(world["cl_test"])])
+
+
+def test_audiocaps_caches_for_clotho_runs(world, monkeypatch):
+    check, dev, common = reverse_world(world, monkeypatch)
+    out = world["root"] / "audiocaps_retrieval_drcap"
+    args = ["audiocaps-eval", "--out_dir", str(out), *common, "--audio_dir", str(world["ac_audio"]),
+            "--ac_data", str(world["data"]), "--ac_train_csv", str(world["data"] / "train.csv")]
+    retrieve.main(args)
+    names = sorted(p.name for p in out.glob("retrieved_*.json"))
+    assert names == ["retrieved_top4_ds-ac_test.json", "retrieved_top4_ds-ac_val.json",
+                     "retrieved_top4_ds-clotho_test.json", "retrieved_top4_ds-clotho_val.json"]
+    ac = json.loads((out / "retrieved_top4_ds-ac_val.json").read_text())
+    assert set(ac) == {"va0_0", "va1_0"} and ac["va0_0"][0] == "a dog barks loudly."
+    assert "video unavailable" not in sum(ac.values(), [])                    # placeholders are not retrievable
+    cl = json.loads((out / "retrieved_top4_ds-clotho_test.json").read_text())
+    assert cl["te1_0"][0] in ("rain falls on a roof.", "heavy rain falls.", "a dog barks loudly.", "dog barks.")
+    assert set(cl) == {"te0_0", "te1_0"}
+
+    # An evaluation clip whose caption is in the datastore: refused.
+    leaky = world["root"] / "leaky"
+    leaky.mkdir()
+    pd.read_csv(world["data"] / "train.csv").head(2).to_csv(leaky / "val.csv", index=False)
+    pd.read_csv(world["data"] / "test.csv").to_csv(leaky / "test.csv", index=False)
+    with pytest.raises(SystemExit, match="2 query clips are also in the datastore"):
+        retrieve.main([*args[:2], str(world["root"] / "x"), *args[3:-4], "--ac_data", str(leaky),
+                       "--ac_train_csv", str(world["data"] / "train.csv")])
+
+
+def test_stage4_caches_need_the_check(world, monkeypatch):
+    monkeypatch.setattr(retrieve, "DRCapRetriever", StandInDRCap)
+    with pytest.raises(SystemExit, match="no passed .*check_drcap.json"):
+        retrieve.main(["clotho-train", "--retriever", "drcap", "--checkpoint", "x.pt", "--text_dir", "t",
+                       "--check_dir", str(world["root"] / "nowhere"), "--out_dir", str(world["root"] / "o"),
+                       "--clotho_data", str(world["clotho"]), "--audio_train", "d", "--audio_val", "v", "--audio_test", "t"])
+    with pytest.raises(SystemExit, match="no passed .*check_laion.json"):
+        retrieve.main(["audiocaps-eval", "--retriever", "laion", "--check_dir", str(world["root"] / "nowhere"),
+                       "--out_dir", str(world["root"] / "o"), "--clotho_data", str(world["clotho"]),
+                       "--audio_dir", str(world["ac_audio"])])
+
+
+def test_audiocaps_caches_need_every_clip(world, monkeypatch):
+    check, dev, common = reverse_world(world, monkeypatch)
+    (world["ac_audio"] / "te1_0.wav").unlink()
+    with pytest.raises(SystemExit, match="1 of 2 clips of .*test.csv have no audio"):
+        retrieve.main(["audiocaps-eval", "--out_dir", str(world["root"] / "ac_r"), *common, "--audio_dir",
+                       str(world["ac_audio"]), "--ac_data", str(world["data"]),
+                       "--ac_train_csv", str(world["data"] / "train.csv")])

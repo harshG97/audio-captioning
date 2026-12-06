@@ -438,6 +438,32 @@ to -3 and the length control from +2 to -4 (a positive value shortens). The
 rule `ac-confirm` reads is stage 2's. `tune.py` records the dataset a pick was
 made on, and `confirm.py` applies it only to folders of that dataset.
 
+**With retrieval** (stage 4's arms C to F, DRCap's CLAP for now):
+
+```bash
+# once, after the development audio is unpacked: the Clotho training caches and the AudioCaps caches
+RECAP_GPU=h200 style_prior/submit.sh retrieval-reverse-drcap
+# per seed: KR-drcap's recipe on Clotho
+RECAP_GPU=h200 SEED=42 RECIPE_FROM=a_paper_k3_beats-medium-drcap_s42 \
+    CLOTHO_CACHES=~/scratch/recap/clotho_run_drcap style_prior/submit.sh clotho-train
+# per run: the grid with the target datastore, the pick, the picks on test, and arm C
+RECAP_GPU=h200 RUN=a_clotho_k3_beats-medium-drcap_s42 RETRIEVER=drcap DATASTORE=ac style_prior/submit.sh ac-tune
+python -m style_prior.tune <run 1>/style_prior_audiocaps_ds-ac_val <run 2>/style_prior_audiocaps_ds-ac_val \
+    --output ~/scratch/recap/style_prior/audiocaps_tuned_first10_kr-drcap.json
+RECAP_GPU=h200 RUN=a_clotho_k3_beats-medium-drcap_s42 RETRIEVER=drcap DATASTORE=ac style_prior/submit.sh ac-confirm
+RECAP_GPU=h200 RUN=a_clotho_k3_beats-medium-drcap_s42 RETRIEVER=drcap DATASTORE=clotho style_prior/submit.sh ac-decode
+```
+
+`retrieve.py clotho-train` makes the training caches (`clotho_run_drcap/`): top-4
+Clotho development captions for every development clip, its own captions
+excluded, and for every validation and evaluation clip. `retrieve.py
+audiocaps-eval` makes the caches for all 495 AudioCaps validation and 975 test
+clips from ds-ac (the paper-split training captions) and ds-clotho
+(`audiocaps_retrieval_drcap/`). Both need the retriever's passed check from
+stage 3. `clotho-train` with a K>0 `RECIPE_FROM` needs `CLOTHO_CACHES`, made
+with that run's retriever and holding every clip. Results go to
+`<run>/style_prior_audiocaps_ds-<datastore>[_val]/`; the rule is stage 3's.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the

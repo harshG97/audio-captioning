@@ -33,10 +33,16 @@ written now; otherwise it stops rather than change the inputs of a run that
 may already be trained on them.
 
 `recipe` prints the settings to train with, as shell lines for submit.sh:
-those of a finished AudioCaps run without retrieval (--from), with the
+those of a finished AudioCaps run on the paper split (--from), with the
 folders and the seed replaced. Everything else that shapes training is set
 to the training job's default, so nothing left in the shell can change it.
-It stops if --from has settings beyond the K0 recipe.
+It stops if --from has settings beyond the K0 or KR recipe. For a run with
+retrieved captions (K>0, such as a_paper_k3_beats-medium-drcap_s42), --caches
+is the folder of Clotho training caches (style_prior.retrieve clotho-train):
+it must be made with the reference run's retriever, and give every clip of
+the three splits at least K captions, or it stops. The run is named after
+--from with _paper_ replaced by _clotho_ (c_clotho_k0_beats-medium_s<seed>,
+a_clotho_k3_beats-medium-drcap_s<seed>).
 """
 from __future__ import annotations
 
@@ -59,7 +65,6 @@ REPLACED = ("DATA_DIR", "FEAT_DIR", "CACHE_DIR", "SEED")
 DEFAULTS = {"ARCH": "xattn", "KEEP": "best", "SNAPSHOT_EVERY": "0", "CHECKPOINT_EVERY": "0", "RESUME_FROM": "",
             "LABELS": "0", "ZERO_AUDIO": "0", "LAYER_MERGE": "mix", "AUDIO_POOL": "4", "AUDIO_MERGE": "mean",
             "LORA_R": "16", "LORA_TARGETS": "all", "LORA_DROPOUT": "0.05", "PROJ_LR": "", "LORA_WARMUP": "0"}
-RUN_PREFIX = "c_clotho_k0"
 
 
 # ---------- inputs ----------
@@ -200,28 +205,72 @@ def build_inputs(clotho_data: str, features: str, like: str, output_dir: str) ->
 
 # ---------- recipe ----------
 
-def recipe(reference: str, inputs: str, seed: int, runs_dir: str | None = None) -> dict:
-    """The settings to train a Clotho captioner with: the reference run's, with its folders and seed replaced."""
+def retriever_of(cache_dir: Path) -> str | None:
+    """As style_prior.retrieve.retriever_of (kept here so this module needs no numpy)."""
+    for name in ("retriever.txt", "clap.txt"):
+        if (cache_dir / name).is_file():
+            return (cache_dir / name).read_text().strip()
+    return None
+
+
+def check_caches(caches: Path, inputs: Path, k: int, cache_k: str, variant: str, retriever: str) -> None:
+    """Every clip of the run's three splits has at least K retrieved captions, from the reference run's retriever.
+    The training job keeps only clips with a cache entry, so a missing one would mean training on fewer clips."""
+    if retriever_of(caches) != retriever:
+        raise SystemExit(f"{caches} was made with retriever '{retriever_of(caches)}', but the reference run was "
+                         f"trained on caches made with '{retriever}'")
+    for split in ("train", "val", "test"):
+        path = caches / f"retrieved_top{cache_k}{variant}_{split}.json"
+        if not path.is_file():
+            raise SystemExit(f"no {path}: style_prior/submit.sh retrieval-reverse-<retriever> makes it")
+        cache = json.loads(path.read_text())
+        clips = json.loads((inputs / f"empty_{split}.json").read_text())
+        missing = [c for c in clips if c not in cache]
+        short = [c for c in clips if c in cache and len(cache[c]) < k]
+        if missing or short:
+            raise SystemExit(f"{path}: {len(missing)} of the {len(clips)} clips of {split} have no entry"
+                             + (f" (e.g. {missing[0]})" if missing else "") + f", {len(short)} fewer than {k} captions")
+
+
+def recipe(reference: str, inputs: str, seed: int, runs_dir: str | None = None, caches: str | None = None) -> dict:
+    """The settings to train a Clotho captioner with: the reference run's, with its folders and seed replaced.
+    A reference with retrieved captions (K>0) needs caches of the same retriever for the Clotho clips."""
     ref = reference.rstrip("/")
     s = read_settings(ref)
     lines = [line for line in Path(ref, "settings.txt").read_text().splitlines() if line.strip()]
     keys = [line.partition("=")[0] for line in lines]
     if tuple(keys) != RECIPE_KEYS:
         extra = [k for k in keys if k not in RECIPE_KEYS]
-        raise SystemExit(f"{ref}/settings.txt is not the K0 recipe with default extras"
+        raise SystemExit(f"{ref}/settings.txt is not the K0 or KR recipe with default extras"
                          + (f": it also sets {', '.join(extra)}" if extra else f": its keys are {', '.join(keys)}"))
-    if s["K"] != "0":
-        raise SystemExit(f"{ref} was trained with K={s['K']} retrieved captions; stage 4's recipe is K=0")
     folder = Path(inputs).resolve()
     if not (folder / DATASET_FILE).is_file() or (folder / DATASET_FILE).read_text().split()[:1] != ["clotho"]:
         raise SystemExit(f"{folder} is not a folder made by style_prior.clotho_run inputs (no {DATASET_FILE} "
                          "saying clotho)")
+    k = int(s["K"])
+    if k == 0 and caches:
+        raise SystemExit(f"{ref} was trained without retrieval: --caches does not apply")
+    if k > 0:
+        if not caches:
+            raise SystemExit(f"{ref} was trained with K={k} retrieved captions: give --caches, the training caches "
+                             "of the Clotho clips made with its retriever")
+        if s["CACHE_VARIANT"]:
+            raise SystemExit(f"{ref} was trained on the caches variant '{s['CACHE_VARIANT']}'; stage 4 makes plain top-k ones")
+        home = Path(s["CACHE_DIR"])
+        if retriever_of(home) is None:
+            raise SystemExit(f"{home} (the reference run's caches) has no retriever.txt or clap.txt")
+        cache_dir = Path(caches).resolve()
+        check_caches(cache_dir, folder, k, s["CACHE_K"], s["CACHE_VARIANT"], retriever_of(home))
+    else:
+        cache_dir = folder
     variant = next((w.partition("=")[2] for w in (folder / DATASET_FILE).read_text().split()
                     if w.startswith("variant=")), "")
-    tag = os.path.basename(ref).split("_k0", 1)[-1].rsplit("_s", 1)[0]       # c_paper_k0_beats-medium_s2 -> _beats-medium
-    name = f"{RUN_PREFIX}{tag}" + ("" if variant == "first10" else f"-{variant}") + f"_s{seed}"
+    base = os.path.basename(ref).rsplit("_s", 1)[0]          # c_paper_k0_beats-medium_s2 -> c_paper_k0_beats-medium
+    if "_paper_" not in base:
+        raise SystemExit(f"{ref}: expected a run trained on the paper split (a name with _paper_)")
+    name = base.replace("_paper_", "_clotho_", 1) + ("" if variant == "first10" else f"-{variant}") + f"_s{seed}"
     env = {key: s[key] for key in RECIPE_KEYS if key not in REPLACED}
-    env.update(DATA_DIR=str(folder), FEAT_DIR=str(folder), CACHE_DIR=str(folder), SEED=str(seed), RUN_NAME=name,
+    env.update(DATA_DIR=str(folder), FEAT_DIR=str(folder), CACHE_DIR=str(cache_dir), SEED=str(seed), RUN_NAME=name,
                LABELS_DIR=str(folder), **DEFAULTS,
                EVAL_SETS=f"val:{folder}/val.csv:val test:{folder}/test.csv:test")
     if runs_dir:
@@ -239,10 +288,12 @@ def main(argv=None) -> None:
     i.add_argument("--like", required=True, help="The features folder of the AudioCaps runs (encoder.txt)")
     i.add_argument("--output_dir", required=True)
     r = sub.add_parser("recipe", help="Print the settings to train with, as shell lines")
-    r.add_argument("--from", dest="reference", required=True, help="A finished AudioCaps run without retrieval")
+    r.add_argument("--from", dest="reference", required=True,
+                   help="A finished AudioCaps run on the paper split: K0, or with retrieved captions (then --caches)")
     r.add_argument("--inputs", required=True, help="The folder made by 'inputs'")
     r.add_argument("--seed", type=int, required=True)
     r.add_argument("--runs_dir", default=None)
+    r.add_argument("--caches", default=None, help="For a reference with retrieval: the Clotho training caches")
     r.add_argument("--settings", action="store_true", help="Print the settings.txt the run should get instead")
     args = p.parse_args(argv)
     if args.what == "inputs":
@@ -251,7 +302,7 @@ def main(argv=None) -> None:
             print(f"{how:8s} {Path(made['output_dir'], name)}")
         print(f"clips: " + ", ".join(f"{s} {n}" for s, n in made["clips"].items()) + f"  (variant {made['variant']})")
         return
-    made = recipe(args.reference, args.inputs, args.seed, args.runs_dir)
+    made = recipe(args.reference, args.inputs, args.seed, args.runs_dir, args.caches)
     if args.settings:
         print(made["settings"])
         return

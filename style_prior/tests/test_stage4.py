@@ -273,7 +273,7 @@ def test_the_training_job_writes_the_settings_the_recipe_says(stage4, tmp_path):
 
 @pytest.mark.parametrize("change, message", [
     (lambda t: t + "LABELS=5 LABELS_DIR=/x\n", "it also sets LABELS"),
-    (lambda t: t.replace("K=0\n", "K=3\n"), "trained with K=3"),
+    (lambda t: t.replace("K=0\n", "K=3\n"), "trained with K=3 retrieved captions: give --caches"),
     (lambda t: t.replace("XATTN=7\n", ""), "its keys are"),
     (lambda t: t + "KEEP=last\nSNAPSHOT_EVERY=0\nCHECKPOINT_EVERY=20\n", "it also sets KEEP"),
 ])
@@ -471,7 +471,9 @@ def test_the_jobs_take_clotho_runs_only(world, stage4, tmp_path):
     result = submit({**base, "RUN": str(world["run"])}, "ac-tune", tmp_path=tmp_path)
     assert result.returncode == 1 and "was not trained on Clotho" in result.stderr
     result = submit({**base, "RUN": str(stage4["run"]), "RETRIEVER": "laion"}, "ac-tune", tmp_path=tmp_path)
-    assert result.returncode == 1 and "do not apply to the ac-* jobs" in result.stderr
+    assert result.returncode == 1 and "trained without retrieval: RETRIEVER and DATASTORE do not apply" in result.stderr
+    result = submit({**base, "RUN": str(stage4["run"])}, "ac-decode", tmp_path=tmp_path)
+    assert result.returncode == 1 and "ac-decode is for runs with retrieval" in result.stderr
 
 
 def test_the_training_job_as_submitted(stage4, tmp_path):
@@ -557,3 +559,263 @@ def test_a_clotho_run_decodes_its_own_sets_by_default(stage4, tmp_path, clean_en
     base = json.loads((run / "style_prior" / "base" / "preds_val.json").read_text())
     assert set(base) == {"rain on roof", "bird, song", "old door"}
     assert "DATASET=" not in (run / "style_prior" / "inputs.txt").read_text()
+
+
+# ---------- with retrieval: a captioner trained on Clotho with retrieved captions ----------
+
+DRCAP = "drcap-clap sha256=abc"
+CLOTHO_DEV = ["water flows in a stream.", "a door slams shut.", "wind howls outside.", "a bird sings.",
+              "footsteps on gravel.", "a crowd murmurs."]
+AC_TRAIN = ["a dog barks.", "a car passes by.", "people talk.", "a bell rings.", "rain falls.", "a man speaks."]
+KR_RECIPE = RECIPE.replace("K=0\n", "K=3\n").replace("CACHE_DIR=/x/features_beats\n", "CACHE_DIR={home}\n")
+
+
+def caches_for(folder: Path, clips_by_name: dict, captions: list, identity: str = DRCAP) -> Path:
+    """retrieved_top4_<name>.json for each name: four captions per clip, starting at a different one."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "retriever.txt").write_text(identity + "\n")
+    for name, clips in clips_by_name.items():
+        (folder / f"retrieved_top4_{name}.json").write_text(json.dumps(
+            {clip: (captions * 2)[i % len(captions):i % len(captions) + 4] for i, clip in enumerate(clips)}))
+    return folder
+
+
+@pytest.fixture(scope="module")
+def kr4(world, stage4, tmp_path_factory):
+    """The Clotho captioner made into one trained with K=3 retrieved Clotho captions (its own captions written by
+    evaluate.py with its caches), the reference AudioCaps run it copies, and the AudioCaps caches it is decoded with."""
+    root = tmp_path_factory.mktemp("kr4")
+    inputs = stage4["out"]
+    clotho_caches = caches_for(root / "clotho_run_drcap",
+                               {s: [Path(n).stem for n in CLIPS[s]] for s in ("train", "val", "test")}, CLOTHO_DEV)
+    run = root / "runs" / "a_clotho_k3_tiny_s42"
+    shutil.copytree(stage4["run"], run)
+    config = json.loads((run / "config.json").read_text())
+    config.update(rag=True, retrieval_k=3, retrieval_strategy="topk")
+    (run / "config.json").write_text(json.dumps(config))
+    (run / "settings.txt").write_text(f"K=3\nCACHE_K=4\nCACHE_VARIANT=\nDATA_DIR={inputs}\nFEAT_DIR={inputs}\n"
+                                      f"CACHE_DIR={clotho_caches}\nSEED=42\n")
+    for split in ("val", "test"):
+        subprocess.run([sys.executable, str(REPO / "evaluate.py"), "--checkpoint", str(run),
+                        "--csv_path", str(inputs / f"{split}.csv"), "--hdf5_path", str(inputs / f"audiocaps_{split}.hdf5"),
+                        "--retrieval_cache", str(clotho_caches / f"retrieved_top4_{split}.json"),
+                        "--output_path", str(run / f"preds_{split}.json"), "--device", "cpu"],
+                       check=True, cwd=REPO, capture_output=True)
+    ac_ids = {}
+    for split in ("val", "test"):
+        frame = pd.read_csv(world["data"] / f"{split}.csv")
+        ac_ids[split] = list(dict.fromkeys(frame["youtube_id"] + "_" + frame["start_time"].astype(str)))
+    ac_caches = caches_for(root / "audiocaps_retrieval_drcap",
+                           {f"ds-ac_{s}": ac_ids[s] for s in ac_ids}, AC_TRAIN)
+    caches_for(ac_caches, {f"ds-clotho_{s}": ac_ids[s] for s in ac_ids}, CLOTHO_DEV)
+    home = caches_for(root / "features_drcap", {}, AC_TRAIN)        # the reference run's caches: retriever.txt only
+    return {"run": run, "clotho_caches": clotho_caches, "ac_caches": ac_caches, "home": home, "root": root}
+
+
+def kr_reference(tmp_path: Path, kr4: dict) -> Path:
+    ref = tmp_path / "runs" / "a_paper_k3_beats-medium-drcap_s42"
+    ref.mkdir(parents=True)
+    (ref / "settings.txt").write_text(KR_RECIPE.format(home=kr4["home"]))
+    return ref
+
+
+def test_the_kr_recipe_takes_the_clotho_caches(stage4, kr4, tmp_path):
+    ref = kr_reference(tmp_path, kr4)
+    made = clotho_run.recipe(str(ref), str(stage4["out"]), 42, caches=str(kr4["clotho_caches"]))
+    inputs = str(stage4["out"].resolve())
+    assert made["run_name"] == "a_clotho_k3_beats-medium-drcap_s42"
+    assert made["env"]["K"] == "3" and made["env"]["CACHE_K"] == "4"
+    assert made["env"]["CACHE_DIR"] == str(kr4["clotho_caches"].resolve()) and made["env"]["FEAT_DIR"] == inputs
+    assert f"CACHE_DIR={kr4['clotho_caches'].resolve()}" in made["settings"].splitlines()
+    with pytest.raises(SystemExit, match="give --caches"):
+        clotho_run.recipe(str(ref), str(stage4["out"]), 42)
+    k0 = reference_run(tmp_path / "k0")
+    with pytest.raises(SystemExit, match="trained without retrieval: --caches does not apply"):
+        clotho_run.recipe(str(k0), str(stage4["out"]), 42, caches=str(kr4["clotho_caches"]))
+    assert clotho_run.recipe(str(k0), str(stage4["out"]), 42)["env"]["CACHE_DIR"] == inputs
+
+
+def test_the_kr_recipe_checks_the_caches(stage4, kr4, tmp_path):
+    ref = kr_reference(tmp_path, kr4)
+    other = tmp_path / "laion_caches"
+    shutil.copytree(kr4["clotho_caches"], other)
+    (other / "retriever.txt").write_text("laion/clap-htsat-unfused\n")
+    with pytest.raises(SystemExit, match="made with retriever 'laion/clap-htsat-unfused', but the reference run"):
+        clotho_run.recipe(str(ref), str(stage4["out"]), 1, caches=str(other))
+    (other / "retriever.txt").write_text(DRCAP + "\n")
+    train = json.loads((other / "retrieved_top4_train.json").read_text())
+    del train["dev 3"]
+    train["dev 4"] = train["dev 4"][:2]
+    (other / "retrieved_top4_train.json").write_text(json.dumps(train))
+    with pytest.raises(SystemExit, match="1 of the 8 clips of train have no entry \\(e.g. dev 3\\), 1 fewer than 3"):
+        clotho_run.recipe(str(ref), str(stage4["out"]), 1, caches=str(other))
+    train = json.loads((kr4["clotho_caches"] / "retrieved_top4_train.json").read_text())
+    (other / "retrieved_top4_train.json").write_text(json.dumps({**train, "dev 4": train["dev 4"][:2]}))
+    with pytest.raises(SystemExit, match="0 of the 8 clips of train have no entry, 1 fewer than 3 captions"):
+        clotho_run.recipe(str(ref), str(stage4["out"]), 1, caches=str(other))
+    (other / "retrieved_top4_test.json").unlink()
+    (other / "retrieved_top4_train.json").write_text(json.dumps({**train, "dev 3": CLOTHO_DEV[:4], "dev 4": CLOTHO_DEV[:4]}))
+    with pytest.raises(SystemExit, match="no .*retrieved_top4_test.json"):
+        clotho_run.recipe(str(ref), str(stage4["out"]), 1, caches=str(other))
+    shutil.rmtree(kr4["home"].parent / "nohome", ignore_errors=True)
+    (tmp_path / "x" / "runs" / "a_paper_k3_beats-medium-drcap_s42").mkdir(parents=True)
+    (tmp_path / "x" / "runs" / "a_paper_k3_beats-medium-drcap_s42" / "settings.txt").write_text(
+        KR_RECIPE.format(home=tmp_path / "nohome"))
+    with pytest.raises(SystemExit, match="has no retriever.txt or clap.txt"):
+        clotho_run.recipe(str(tmp_path / "x" / "runs" / "a_paper_k3_beats-medium-drcap_s42"), str(stage4["out"]), 1,
+                          caches=str(kr4["clotho_caches"]))
+
+
+def test_the_training_job_writes_the_kr_settings(stage4, kr4, tmp_path):
+    ref = kr_reference(tmp_path, kr4)
+    made = clotho_run.recipe(str(ref), str(stage4["out"]), 7, str(tmp_path / "runs"), caches=str(kr4["clotho_caches"]))
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "python").write_text("#!/bin/sh\nexit 3\n")
+    (fake / "python").chmod(0o755)
+    env = dict(os.environ, SKIP_CONDA="1", PATH=f"{fake}:{os.environ['PATH']}", CACHE_VARIANT="_dedup", K="0")
+    env.update(made["env"])
+    result = subprocess.run(["bash", str(REPO / "scripts" / "phoenix_train.sbatch")], env=env, cwd=REPO,
+                            capture_output=True, text=True)
+    assert result.returncode == 3, result.stderr[-2000:]
+    written = (tmp_path / "runs" / "a_clotho_k3_beats-medium-drcap_s7" / "settings.txt").read_text()
+    assert written.strip() == made["settings"]
+
+
+def test_a_clotho_retrieval_run_decodes_audiocaps(world, stage4, kr4, tmp_path, clean_env, capsys):
+    run = copy(kr4["run"], tmp_path)
+    out = decode_ac(stage4, world, run, run / "style_prior_audiocaps_ds-ac_val", "--dataset_cache_dir",
+                    str(kr4["ac_caches"]), "--datastore", "ac", "--target_lm", str(stage4["lms"] / "all"),
+                    "--prior", "lm", "--prior_lm", str(stage4["lms"] / "clotho"), "--a", "0.3", "--b", "0.3",
+                    "--eos_bias", "1")
+    printed = capsys.readouterr().out
+    assert "val: plain decoding reproduces the run's own captions for 3 of 3 clips" in printed
+    record = (out / "inputs.txt").read_text().splitlines()
+    assert "DATASET=audiocaps" in record and f"DATASET_CACHE_DIR={kr4['ac_caches']}" in record
+    assert "DATASTORE=ds-ac" in record and f"RETRIEVER={DRCAP}" in record
+    assert tune.retrieval_of(out) is not None
+    base = json.loads((out / "base" / "preds_validation.json").read_text())
+    assert set(base) == {"v0_0", "v1_0", "v2_0"}
+
+    # Caches of another retriever, and a run's own caches missing a clip: refused.
+    odd = tmp_path / "odd"
+    shutil.copytree(kr4["ac_caches"], odd)
+    (odd / "retriever.txt").write_text("laion/clap-htsat-unfused\n")
+    with pytest.raises(SystemExit, match="A captioner is decoded only with its own retriever"):
+        decode_ac(stage4, world, run, run / "x", "--dataset_cache_dir", str(odd), "--datastore", "ac")
+    with pytest.raises(SystemExit, match="trained with 3 retrieved captions in its prompt: decoding audiocaps needs"):
+        decode_ac(stage4, world, run, run / "y")
+
+
+def kr_submit_base(world, stage4, kr4) -> dict:
+    return {"RUN": str(kr4["run"]), "SCRATCH_RECAP": str(kr4["root"]), "AC_FEAT_DIR": str(stage4["ac"]),
+            "AC_DATA": str(world["data"]), "RETRIEVER": "drcap"}
+
+
+def test_the_retrieval_jobs_as_submitted(world, stage4, kr4, tmp_path):
+    base = kr_submit_base(world, stage4, kr4)
+    run = kr4["run"]
+    sbatch = {"DRY_RUN": "1", "LOCAL": "0", "RECAP_ACCOUNT": "x"}
+    result = submit({**base, **sbatch, "DATASTORE": "ac"}, "ac-tune", tmp_path=tmp_path)
+    assert result.returncode == 0, result.stderr
+    got = shown(result)
+    assert got["DECODE_OUT"] == f"{run}/style_prior_audiocaps_ds-ac_val" and got["DATASTORE"] == "ac"
+    assert got["DATASET_CACHE_DIR"] == f"{kr4['root']}/audiocaps_retrieval_drcap"
+    assert got["CONFIRM_ARGS"] == "--go 0.02 --stop 0.01 --fense_against length"
+    assert got["PUSH"] == "2 1 0 -1 -2 -3" and got["PRIOR_LM"] == "clotho" and got["TARGETS"] == "all"
+    assert "--time=16:00:00" in result.stdout
+
+    result = submit({**base, **sbatch, "DATASTORE": "ac"}, "ac-confirm", tmp_path=tmp_path)
+    got = shown(result)
+    assert got["TUNED"].endswith("/style_prior/audiocaps_tuned_first10_kr-drcap.json")
+    assert got["DECODE_OUT"] == f"{run}/style_prior_audiocaps_ds-ac" and "--time=03:00:00" in result.stdout
+
+    result = submit({**base, **sbatch, "DATASTORE": "clotho"}, "ac-decode", tmp_path=tmp_path)
+    assert result.returncode == 0, result.stderr
+    got = shown(result)
+    assert got["DECODE_OUT"] == f"{run}/style_prior_audiocaps_ds-clotho" and got["TARGETS"] == ""
+    assert got["EVAL_SETS"] == f"evaluation:{world['data']}/test.csv:test" and "--time=01:00:00" in result.stdout
+
+    result = submit({**base, **sbatch, "DATASTORE": "clotho"}, "ac-aac", tmp_path=tmp_path)
+    assert result.returncode == 0 and "TUNED" not in shown(result)
+
+    for job, store, message in (("ac-tune", "clotho", "DATASTORE=clotho is decoded plain only"),
+                                ("ac-confirm", "clotho", "DATASTORE=clotho is decoded plain only"),
+                                ("ac-decode", "ac", "with DATASTORE=ac use ac-tune and ac-confirm"),
+                                ("ac-tune", "", "set DATASTORE to ac (the target) or clotho (the source)")):
+        result = submit({**base, "DATASTORE": store}, job, tmp_path=tmp_path)
+        assert result.returncode == 1 and message in result.stderr, (job, store, result.stderr)
+    result = submit({**base, "RETRIEVER": "", "DATASTORE": "ac"}, "ac-tune", tmp_path=tmp_path)
+    assert result.returncode == 1 and "set RETRIEVER to laion or drcap" in result.stderr
+    result = submit({**base, "DATASTORE": "ac", "DRY_RUN": "0", "LOCAL": "0", "RECAP_ACCOUNT": "x",
+                     "SCRATCH_RECAP": str(tmp_path)}, "ac-tune", tmp_path=tmp_path)
+    assert result.returncode == 1 and "retrieved_top4_ds-ac_val.json: run style_prior/submit.sh retrieval-reverse-drcap first" in result.stderr
+
+
+def test_the_kr_training_job_as_submitted(stage4, kr4, tmp_path):
+    ref = kr_reference(tmp_path, kr4)
+    result = submit({"SEED": "1", "RECIPE_FROM": str(ref), "CLOTHO_RUN_INPUTS": str(stage4["out"]),
+                     "CLOTHO_CACHES": str(kr4["clotho_caches"]), "SCRATCH_RECAP": str(tmp_path)},
+                    "clotho-train", tmp_path=tmp_path)
+    assert result.returncode == 0, result.stderr
+    got = shown(result)
+    assert got["RUN_NAME"] == "a_clotho_k3_beats-medium-drcap_s1" and got["K"] == "3"
+    assert got["CACHE_DIR"] == str(kr4["clotho_caches"].resolve())
+    assert f"  CACHE_DIR={kr4['clotho_caches'].resolve()}" in result.stdout
+    result = submit({"SEED": "1", "RECIPE_FROM": str(ref), "CLOTHO_RUN_INPUTS": str(stage4["out"]),
+                     "SCRATCH_RECAP": str(tmp_path)}, "clotho-train", tmp_path=tmp_path)
+    assert result.returncode == 1 and "give --caches" in result.stderr
+
+
+def test_the_reverse_retrieval_job(tmp_path):
+    result = submit({"SCRATCH_RECAP": str(tmp_path), "DRY_RUN": "1", "LOCAL": "0", "RECAP_ACCOUNT": "x"},
+                    "retrieval-reverse-drcap", tmp_path=tmp_path)
+    assert result.returncode == 0, result.stderr
+    got = shown(result)
+    assert got["STAGE"] == "reverse-drcap" and "--time=03:00:00" in result.stdout
+    env = dict(os.environ, STAGE="reverse-drcap", DRY_RUN="1", SCRATCH_RECAP=str(tmp_path))
+    result = subprocess.run(["bash", str(REPO / "style_prior" / "phoenix_retrieval.sbatch")], env=env, cwd=REPO,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert f"check: {tmp_path}/clotho_retrieval_drcap/check_drcap.json" in result.stdout
+    assert f"Clotho training caches: {tmp_path}/clotho_run_drcap" in result.stdout
+    assert f"AudioCaps caches: {tmp_path}/audiocaps_retrieval_drcap  (clips: data/val.csv, data/test.csv" in result.stdout
+    result = subprocess.run(["bash", str(REPO / "style_prior" / "phoenix_retrieval.sbatch")],
+                            env=dict(env, STAGE="reverse-other"), cwd=REPO, capture_output=True, text=True)
+    assert result.returncode == 1 and "STAGE must be laion or drcap, or reverse-laion or reverse-drcap" in result.stderr
+
+
+def test_the_reverse_retrieval_job_runs_both_commands_into_their_folders(tmp_path):
+    """The job script itself (not a dry run), with a stand-in python that records what it is asked to run."""
+    scratch, proj = tmp_path / "recap", tmp_path / "proj"
+    for folder in ("clotho", "clotho_retrieval_drcap", "features_unfused", "clotho_run_drcap", "audiocaps_retrieval_drcap"):
+        (scratch / folder).mkdir(parents=True)
+    for split in ("train", "val", "test"):
+        (scratch / "clotho" / f"{split}.csv").write_text("file_name,caption\n")
+    (scratch / "features_unfused" / "retrieved_top4_test.json").write_text("{}")
+    (scratch / "clotho_retrieval_drcap" / "check_drcap.json").write_text('{"passed": true}')
+    (proj / "clotho" / "development").mkdir(parents=True)
+    drcap = tmp_path / "drcap"
+    (drcap / "DRCap" / "clap" / "logging").mkdir(parents=True)
+    (drcap / "DRCap" / "clap" / "best_model.pt").write_text("x")
+    (drcap / "DRCap" / "clap" / "logging" / "output.txt").write_text("x")
+    (drcap / "roberta-base").mkdir()
+    (drcap / "roberta-base" / "config.json").write_text("{}")
+    fake, log = tmp_path / "bin", tmp_path / "calls.txt"
+    fake.mkdir()
+    (fake / "python").write_text(f'#!/bin/sh\necho "$@" >> {log}\nexit 0\n')
+    (fake / "python").chmod(0o755)
+    env = dict(os.environ, STAGE="reverse-drcap", SCRATCH_RECAP=str(scratch), PROJ=str(proj), DRCAP_DIR=str(drcap),
+               SKIP_CONDA="1", PATH=f"{fake}:{os.environ['PATH']}", HF_HOME=str(tmp_path / "hf"))
+    env.pop("DRY_RUN", None)
+    result = subprocess.run(["bash", str(REPO / "style_prior" / "phoenix_retrieval.sbatch")], env=env, cwd=REPO,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-2000:]
+    calls = [line for line in log.read_text().splitlines() if line.startswith("-m style_prior.retrieve")]
+    assert len(calls) == 2
+    assert calls[0].startswith("-m style_prior.retrieve clotho-train --retriever drcap")
+    assert f"--check_dir {scratch}/clotho_retrieval_drcap" in calls[0] and f"--out_dir {scratch}/clotho_run_drcap" in calls[0]
+    assert f"--audio_train {proj}/clotho/development" in calls[0] and "--checkpoint" in calls[0]
+    assert calls[1].startswith("-m style_prior.retrieve audiocaps-eval --retriever drcap")
+    assert f"--out_dir {scratch}/audiocaps_retrieval_drcap" in calls[1] and "--ac_data data " in calls[1]
+    assert "--ac_train_csv data/paper_split/train.csv" in calls[1]
