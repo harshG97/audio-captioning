@@ -206,8 +206,8 @@ def test_refusals(tmp_path):
     with pytest.raises(SystemExit, match="has no encoder.txt"):
         build(paths)
 
-    paths = make_clotho(tmp_path / "d", {**CLIPS, "test": {**CLIPS["test"], "old door.wav": ["a door.", "a door shuts."]}})
-    with pytest.raises(SystemExit, match="1 clips are in both val and test, e.g. old door"):
+    paths = make_clotho(tmp_path / "d", {**CLIPS, "test": {**CLIPS["test"], "dev 2.wav": ["a door.", "a door shuts."]}})
+    with pytest.raises(SystemExit, match="1 clips are in both train and test, e.g. dev 2"):
         build(paths)
 
     paths = make_clotho(tmp_path / "e")
@@ -819,3 +819,13 @@ def test_the_reverse_retrieval_job_runs_both_commands_into_their_folders(tmp_pat
     assert calls[1].startswith("-m style_prior.retrieve audiocaps-eval --retriever drcap")
     assert f"--out_dir {scratch}/audiocaps_retrieval_drcap" in calls[1] and "--ac_data data " in calls[1]
     assert "--ac_train_csv data/paper_split/train.csv" in calls[1]
+
+
+def test_a_name_in_both_val_and_test_is_kept(tmp_path, capsys):
+    """Clotho has two names in both validation and evaluation (different recordings); those sets are separate files."""
+    clips = {**CLIPS, "test": {**CLIPS["test"], "old door.wav": ["a door.", "a door shuts."]}}
+    paths = make_clotho(tmp_path, clips)
+    made = build(paths)
+    assert made["clips"] == {"train": 8, "val": 3, "test": 3}
+    assert "note: 1 names are in both val and test (separate files, so kept), e.g. old door" in capsys.readouterr().out
+    assert "old door" in json.loads((paths["out"] / "empty_test.json").read_text())

@@ -28,7 +28,8 @@ Checks, each a stop: the Clotho features were made with the encoder of --like
 (features.txt against encoder.txt); every clip of each CSV has features and
 no feature file holds other clips; the access ids read back from the written
 CSV as they were written (pandas reads some names as numbers or as missing);
-no clip is in two splits. What is there already must be what would be
+no training clip is in validation or evaluation (a name in both of those two
+is kept: they are separate files, and Clotho has two such names). What is there already must be what would be
 written now; otherwise it stops rather than change the inputs of a run that
 may already be trained on them.
 
@@ -180,10 +181,15 @@ def build_inputs(clotho_data: str, features: str, like: str, output_dir: str) ->
         if bad:
             raise SystemExit(f"{csv}: the clip id {bad[0][0]!r} reads back as {bad[0][1]!r}; the training job "
                              "would not find its features")
-    for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
+    # A name in training and in a set the run is evaluated on would mix the two. Validation and evaluation are
+    # read from separate files, so a name in both (Clotho has two: different recordings under one name) is no harm.
+    for a, b in (("train", "val"), ("train", "test")):
         shared = set(ids[a]) & set(ids[b])
         if shared:
             raise SystemExit(f"{len(shared)} clips are in both {a} and {b}, e.g. {sorted(shared)[0]}")
+    shared = set(ids["val"]) & set(ids["test"])
+    if shared:
+        print(f"note: {len(shared)} names are in both val and test (separate files, so kept), e.g. {sorted(shared)[0]}")
 
     out.mkdir(parents=True, exist_ok=True)
     done = {}
