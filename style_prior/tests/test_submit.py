@@ -16,7 +16,7 @@ CLEARED = ["RUN", "RUN_DIR", "RUNS_DIR", "STYLE_DIR", "EVAL_SETS", "LMS", "BASE_
            "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV",
            "BEATS_CKPT", "VARIANTS", "VARIANT", "SPLIT", "CLOTHO_DIR", "CLOTHO_DATA", "CLOTHO_FEAT_ROOT", "DATASET",
            "DATASET_FEAT_DIR", "HOME_CHECK", "DECODE_OUT", "BY_STYLE", "COMPARE_LMS", "AUDIO_DIR", "CHECK_CSV",
-           "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR"]
+           "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR", "CHECKPOINT", "ENCLAP_ROOT", "FEATURES", "ENCLAP_ENV"]
 
 
 @pytest.fixture
@@ -456,3 +456,30 @@ def test_job_script_aac_says_what_it_will_do(scratch):
     missing = subprocess.run(["bash", "style_prior/phoenix_aac.sbatch"], capture_output=True, text=True, cwd=REPO_ROOT,
                              env={k: v for k, v in os.environ.items() if k != "DECODE_OUT"})
     assert missing.returncode != 0 and "set DECODE_OUT" in missing.stderr
+
+
+def test_enclap_features_job(scratch):
+    result = submit("enclap-features", scratch)
+    assert settings(result) == {
+        "STAGE": "features", "SCRATCH_RECAP": str(scratch), "ENCLAP_ROOT": f"{scratch}/enclap",
+        "FEATURES": f"{scratch}/enclap/features"}
+    command = result.stdout.splitlines()[0]
+    assert command.startswith("sbatch --account=acct --qos=inferno --gres=gpu:a100:1 ")
+    assert "--time=02:00:00" in command and command.endswith(" style_prior/phoenix_enclap.sbatch")
+
+
+def test_enclap_repro_job(scratch):
+    result = submit("enclap-repro", scratch, CHECKPOINT="clotho", RUN=RUN)
+    got = settings(result)
+    assert (got["STAGE"], got["CHECKPOINT"], got["FEATURES"]) == ("repro", "clotho", f"{scratch}/enclap/features")
+    assert "RUN_DIR" not in got and "--time=01:00:00" in result.stdout.splitlines()[0]
+
+
+def test_enclap_jobs_refuse(scratch):
+    assert "set CHECKPOINT" in submit("enclap-repro", scratch).stderr
+    assert "set CHECKPOINT" in submit("enclap-repro", scratch, CHECKPOINT="both").stderr
+    assert "does not apply" in submit("enclap-features", scratch, CHECKPOINT="clotho").stderr
+    for gpu in ("h200", "h100", "l40s"):
+        result = submit("enclap-features", scratch, RECAP_GPU=gpu)
+        assert result.returncode != 0 and "torch 1.13" in result.stderr
+    assert submit("enclap-features", scratch, RECAP_GPU="v100").returncode == 0

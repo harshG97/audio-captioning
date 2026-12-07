@@ -45,6 +45,10 @@
 #   RUN=<run> RETRIEVER=drcap DATASTORE=clotho style_prior/submit.sh ac-decode   (arm C: plain decoding only)
 #     Results go to <run>/style_prior_audiocaps_ds-<DATASTORE>[_val]/.
 #
+# The EnCLAP extension (see README.md, "EnCLAP"), in the enclap environment, on A100s (no RUN):
+#   style_prior/submit.sh enclap-features                     EnCodec and CLAP inputs of every clip it decodes (once)
+#   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-repro   their evaluate.py on their test set: the gate
+#
 # RUN is a finished run: its folder name under RUNS_DIR ($SCRATCH_RECAP/runs),
 # or a path. Cluster settings are the ones scripts/submit.sh uses
 # (RECAP_ACCOUNT, RECAP_QOS, RECAP_GPU, RECAP_CPUS, RECAP_MEM, NOTIFY_EMAIL).
@@ -88,6 +92,9 @@
 #                    runs with retrieval: RETRIEVER, DATASTORE (ac: the target, tuned and confirmed; clotho:
 #                    the source, ac-decode only); the grid as above, 16 hours; TUNED [..._kr-<RETRIEVER>.json];
 #                    the rule is stage 3's (--go 0.02 --stop 0.01 --fense_against length)
+#   enclap-*:        ENCLAP_ROOT [$SCRATCH_RECAP/enclap: code/, checkpoints/, clap/]  FEATURES [$ENCLAP_ROOT/features]
+#                    AUDIO_DIR, AC_DATA [data], CLOTHO_DIR, CLOTHO_DATA as above  ENCLAP_ENV [enclap]
+#                    enclap-repro: CHECKPOINT (audiocaps or clotho); results in $ENCLAP_ROOT/<CHECKPOINT>/repro/
 #   OUT_TAG [none]: any clotho or ac job writes to <results folder>_<OUT_TAG> instead, for a second copy of a run
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
 #   AFTER=<job id>   start only after that job ended well (decode after lms)
@@ -147,6 +154,10 @@ jobs:
   ac-decode       a run with retrieval, DATASTORE=clotho: plain decoding on AudioCaps test (stage 4's arm C).
   retrieval-reverse-drcap / retrieval-reverse-laion   the caches for stage 4's runs with retrieval:
             Clotho training caches and AudioCaps caches. No RUN. Needs that retriever's check passed.
+  enclap-features EnCLAP's inputs (EnCodec codes, CLAP embeddings, its own preprocessing) for AudioCaps
+            validation and test and Clotho validation and evaluation. No RUN. Once; continues if cut off.
+  enclap-repro    CHECKPOINT=audiocaps|clotho: their evaluate.py, unchanged, on their own test set, and the
+            gate (CIDEr within 0.03 of the published number). No RUN. After enclap-features.
 USAGE
 }
 
@@ -182,6 +193,10 @@ case $job in
     ac-decode) time=01:00:00 ;;
     # Encoding 5,929 Clotho and 1,470 AudioCaps clips and 62,000 captions: under an hour.
     retrieval-reverse-laion|retrieval-reverse-drcap) time=03:00:00 ;;
+    # About 3,560 clips, one at a time, EnCodec and CLAP on an A100: well under an hour.
+    enclap-features) time=02:00:00 ;;
+    # About 1,000 clips decoded one at a time with 4 beams, then METEOR and SPICE: under half an hour.
+    enclap-repro) time=01:00:00 ;;
     *) echo "unknown job: $job" >&2; usage >&2; exit 1 ;;
 esac
 
@@ -200,7 +215,25 @@ fi
 
 SCRATCH_RECAP=${SCRATCH_RECAP:-$HOME/scratch/recap}
 RUNS_DIR=${RUNS_DIR:-$SCRATCH_RECAP/runs}
-if [[ $job == retrieval-* ]]; then
+if [[ $job == enclap-* ]]; then
+    # No run: EnCLAP's released checkpoints, in their own environment.
+    unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE TUNED AAC_ENV DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS
+    case $GPU in
+        a100*|v100*) ;;
+        *) echo "EnCLAP's environment has torch 1.13, which has no kernels for $GPU cards: RECAP_GPU=a100" >&2; exit 1 ;;
+    esac
+    if [ "$job" = enclap-repro ]; then
+        case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
+        export CHECKPOINT STAGE=repro
+    else
+        [ -z "${CHECKPOINT:-}" ] || { echo "enclap-features makes the inputs of both checkpoints: CHECKPOINT does not apply" >&2; exit 1; }
+        unset CHECKPOINT; export STAGE=features
+    fi
+    export SCRATCH_RECAP ENCLAP_ROOT=${ENCLAP_ROOT:-$SCRATCH_RECAP/enclap}
+    export FEATURES=${FEATURES:-$ENCLAP_ROOT/features}
+    stage=enclap script=style_prior/phoenix_enclap.sbatch
+    SHOWN="STAGE|SCRATCH_RECAP|ENCLAP_ROOT|FEATURES|CHECKPOINT|ENCLAP_ENV|AUDIO_DIR|AC_DATA|CLOTHO_DIR|CLOTHO_DATA"
+elif [[ $job == retrieval-* ]]; then
     # No run: the caches belong to a retriever, and every run of its family uses them.
     unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE TUNED AAC_ENV DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS
     export STAGE=${job#retrieval-} SCRATCH_RECAP

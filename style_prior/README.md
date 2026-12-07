@@ -4,6 +4,8 @@ An experiment kept apart from the rest of the project. It imports from the
 main code (model loading, prompt text, scoring) and nothing in the main code
 imports it. Run everything from the repo root.
 
+The results so far, stages 1 to 4, are in [`RESULTS.md`](RESULTS.md).
+
 ## The idea
 
 A trained captioner writes in the style of its training captions. AudioCaps
@@ -464,6 +466,58 @@ stage 3. `clotho-train` with a K>0 `RECIPE_FROM` needs `CLOTHO_CACHES`, made
 with that run's retriever and holding every clip. Results go to
 `<run>/style_prior_audiocaps_ds-<datastore>[_val]/`; the rule is stage 3's.
 
+## EnCLAP (a published captioner)
+
+The plan is in the project docs `enclap-extension-plan.md` and
+`enclap-code-plan.md`: the fusion on EnCLAP-base (Kim et al., ICASSP 2024,
+MIT), its `audiocaps` checkpoint from AudioCaps to Clotho and its `clotho`
+checkpoint the other way. Their code, checkpoints and CLAP are kept outside
+the repo, in `$SCRATCH_RECAP/enclap/` (`code/`, `checkpoints/`, `clap/`).
+
+**Two environments.** Their preprocessing and evaluation run unchanged in
+`enclap`, with their pinned versions (python 3.9, torch 1.13.1+cu117,
+transformers 4.29.0, laion-clap 1.1.4, encodec 0.1.1, aac-metrics 0.4.2).
+Torch 1.13 has no kernels for H100 or H200 cards, so its jobs run on A100s.
+Our decoding will run in `audio`: their model loads there with one shim
+(`_expand_mask`, which transformers 4.45 renamed), and gave their caption on a
+test clip. Their scoring needs Java in `enclap`, once, on a login node:
+
+```bash
+conda activate enclap
+conda install -y -c conda-forge openjdk=11     # aac-metrics wants Java 8 to 13
+aac-metrics-download
+```
+
+Anything in `enclap` that loads CLAP needs more memory than a login node
+allows: use a job or an `salloc` with 32 GB.
+
+**Inputs** (`enclap_features.py`, job `enclap-features`, once): EnCodec codes
+(24 kHz, 12 kbps, 16 codebooks) and CLAP embeddings, made with their own
+preprocessing calls, for AudioCaps validation and test (`data/val.csv`,
+`data/test.csv`) and Clotho validation and evaluation (`$CLOTHO_DATA`). They
+go to `$SCRATCH_RECAP/enclap/features/<dataset>/{encodec,clap}/<split>/<clip
+id>.npy`, the layout their `evaluate.py --from_preprocessed` reads, with
+`features.txt` saying what made them. For clips over 10 s their CLAP picks
+random chunks, so every clip is encoded with the same seed.
+
+**The gate** (job `enclap-repro`, once per checkpoint): their test CSV is
+pointed at those files (AudioCaps: their `Y<youtube id>` is our clip with that
+id; all 957 must be found), their `evaluate.py` scores it unchanged, and
+`gate.json` says whether its CIDEr is within 0.03 of the published number
+(paper, Tables 1 and 2: AudioCaps 0.780, Clotho 0.461). Fixed in the plan
+before anything ran. The job fails if the gate does, and nothing else is run
+for that checkpoint until the cause is found.
+
+```bash
+style_prior/submit.sh enclap-features
+CHECKPOINT=audiocaps AFTER=<features job> style_prior/submit.sh enclap-repro
+CHECKPOINT=clotho AFTER=<features job> style_prior/submit.sh enclap-repro
+```
+
+Results: `$SCRATCH_RECAP/enclap/<checkpoint>/repro/` (`test_ours.csv`,
+`captions.csv`, `evaluate.log`, `gate.json`). Their captions there are what
+our own decoding must give again (the home check) before any fusion runs.
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -528,6 +582,7 @@ with that run's retriever and holding every clip. Results go to
 | `tune.py` | pick the fusion setting, and the length control's best point, on validation |
 | `confirm.py` | the picks on the evaluation set against what they have to beat, and the rule |
 | `stage3_report.py` | stage 3: both retrieval families side by side, the verdicts, the other comparisons |
+| `stage4_report.py` | stage 4: both families on AudioCaps test, the verdicts, and the replication seeds |
 | `fense.py` | FENSE of decoded captions, with the same intervals |
 | `aac_scores.py` | METEOR, SPICE, SPIDEr, SPIDEr-FL and FENSE from aac-metrics, in its own environment |
 | `aac_check.py` | those set against the project's CIDEr and FENSE, and their tables |
@@ -535,6 +590,8 @@ with that run's retriever and holding every clip. Results go to
 | `clotho_features.py` | BEATs features of long clips, checked against the run's own features |
 | `retrieve.py` | stage 3: the retrievers' checks, DRCap's training caches, the Clotho caches |
 | `clotho_run.py` | stage 4: the folder a captioner trained on Clotho reads, and its recipe |
+| `enclap_features.py` | EnCLAP's inputs with its own preprocessing, its test CSVs pointed at them, the gate |
 | `drcap_clap/` | DRCap's CLAP, rebuilt from SLAM-LLM's code (MIT) so its checkpoint loads strictly |
-| `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
+| `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `phoenix_enclap.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
+| `RESULTS.md` | the results through stage 4 |
 | `tests/` | `python -m pytest style_prior/tests -q` |
