@@ -282,3 +282,88 @@ def test_picks_or_folders_that_do_not_belong_together_are_refused(tmp_path):
     (folder / "confirm.json").write_text(json.dumps(record))
     with pytest.raises(SystemExit, match="was made with the picks in .*clotho_tuned_first10.json"):
         run(root)
+
+
+FIVE = ("42", "1", "2", "3", "4")
+
+
+def replication(root, **kw):
+    record = run(root, seeds=list(FIVE), **kw)
+    report.replicate(record, ["42", "1"], ["2", "3", "4"])
+    return record
+
+
+@pytest.mark.parametrize("k0_gain, word", [
+    ({"2": 0.05, "3": 0.04, "4": 0.06}, "replicates"),
+    ({"2": 0.05, "3": 0.01, "4": 0.06}, "replicates with an exception"),
+    ({"2": 0.05, "3": 0.01, "4": 0.02}, "does not replicate"),
+])
+def test_the_k0_replication_rule_reads_the_new_seeds_one_by_one(tmp_path, k0_gain, word):
+    root, made = build(tmp_path, seeds=FIVE, k0_gain={"42": 0.05, "1": 0.05, **k0_gain})
+    record = replication(root)
+    rep = record["replication"]
+    assert rep["k0"]["verdict"] == word
+    assert rep["k0"]["meets"] == {s: k0_gain[s] >= 0.03 for s in ("2", "3", "4")}
+    assert rep["k0"]["new"]["mean"] == pytest.approx(np.mean([made[("K0", s)] for s in ("2", "3", "4")]))
+    assert rep["k0"]["all"]["n"] == 5
+
+
+def test_the_two_seed_verdicts_stay_those_of_42_and_1(tmp_path):
+    """New KR seeds that would pass do not turn 'redundant' into anything else, nor do failing K0 seeds."""
+    root, made = build(tmp_path, seeds=FIVE, kr_gain={"42": 0.005, "1": 0.002, "2": 0.05, "3": 0.05, "4": 0.05},
+                       k0_gain={"42": 0.05, "1": 0.05, "2": 0.0, "3": 0.0, "4": 0.0})
+    record = replication(root)
+    assert record["families"]["drcap"]["verdict"] == "redundant" and record["k0"]["verdict"] == "transfers"
+    assert record["replication"]["k0"]["verdict"] == "does not replicate"
+    kr = record["replication"]["kr"]["drcap"]
+    assert set(kr["gain"]) == set(FIVE) and kr["gain"]["2"] == pytest.approx(made[("drcap", "2")])
+    assert kr["all"]["sd"] == pytest.approx(np.std([made[("drcap", s)] for s in FIVE], ddof=1))
+    assert kr["new"]["mean"] == pytest.approx(np.mean([made[("drcap", s)] for s in ("2", "3", "4")]))
+    assert "verdict" not in kr
+
+
+def test_a_fense_fall_fails_a_new_seed(tmp_path):
+    root, _ = build(tmp_path, seeds=FIVE)
+    folder = root / "runs" / f"{report.K0_RUN}_s3" / "style_prior_audiocaps"
+    record = json.loads((folder / "confirm.json").read_text())
+    record["rule"].update(fense_change=-0.02, fense_interval=[-0.03, -0.01], fense_falls=True)
+    (folder / "confirm.json").write_text(json.dumps(record))
+    rep = replication(root)["replication"]
+    assert rep["k0"]["meets"]["3"] is False and rep["k0"]["verdict"] == "replicates with an exception"
+
+
+def test_a_new_seed_not_confirmed_yet_leaves_it_open(tmp_path):
+    root, _ = build(tmp_path, seeds=FIVE)
+    (root / "runs" / f"{report.K0_RUN}_s4" / "style_prior_audiocaps" / "confirm.json").unlink()
+    (root / "runs" / f"{report.FAMILIES['drcap']}_s2" / "style_prior_audiocaps_ds-ac" / "confirm.json").unlink()
+    record = replication(root)
+    rep = record["replication"]
+    assert rep["k0"]["verdict"] is None and rep["k0"]["meets"]["4"] is None
+    assert rep["kr"]["drcap"]["all"] is None and rep["kr"]["drcap"]["new"] is None
+    assert "seed 4: no confirm.json for K0 (submit.sh ac-confirm)" in record["missing"]
+    assert record["k0"]["verdict"] == "transfers"
+
+
+def test_main_writes_the_replication_report_apart(tmp_path, capsys):
+    root, _ = build(tmp_path, seeds=FIVE)
+    report.main(["--scratch", str(root), "--resamples", "200"])
+    two = (root / "style_prior" / "stage4_report_first10" / "report.txt").read_text()
+    report.main(["--scratch", str(root), "--resamples", "200", "--new_seeds", "2", "3", "4"])
+    out = root / "style_prior" / "stage4_report_first10_replication"
+    text = (out / "report.txt").read_text()
+    assert (root / "style_prior" / "stage4_report_first10" / "report.txt").read_text() == two
+    assert "K0-clotho (stage 2's rule, B - A', seeds 42, 1): transfers" in text
+    assert "K0-clotho, replication seeds 2, 3, 4 (stage 2's replication rule, picks unchanged): replicates" in text
+    assert "KR-drcap, seeds 2, 3, 4 added after the two-seed verdict: no verdict, reported as it is" in text
+    assert "=== seed 4: 40 clips" in text and "x0." not in text
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["--seeds", "42", "1", "2"], "the plan's rules read two seeds"),
+    (["--new_seeds", "1", "2"], "must be new"),
+    (["--new_seeds", "2", "2"], "must be new"),
+    (["--new_seeds", "2"], "at least two new seeds"),
+])
+def test_seed_lists_the_rules_cannot_read_are_refused(tmp_path, argv, message):
+    with pytest.raises(SystemExit, match=message):
+        report.main(["--scratch", str(tmp_path)] + argv)

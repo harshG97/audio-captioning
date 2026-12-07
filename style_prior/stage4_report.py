@@ -36,6 +36,22 @@ retrieved (expected 0), and the published Clotho to AudioCaps numbers.
 Every difference has a 95% interval from a paired bootstrap over clips; within
 a seed all comparisons share one set of draws. Writes report.txt and
 report.json into --out; neither holds any caption.
+
+    python -m style_prior.stage4_report --new_seeds 2 3 4
+
+The replication seeds (fixed after the two-seed result: project docs
+clotho-stage4-reverse-plan.md and clotho-stage4-kr-extra-seeds.md). The two
+verdicts above stay those of --seeds (42 and 1). Added:
+
+    K0-clotho   stage 2's replication rule over the new seeds: each meets the
+                rule on its own (+0.03, interval clear of zero, FENSE not
+                falling against plain). Replicates if all do, replicates with
+                an exception if all but one do, does not replicate otherwise.
+    KR-drcap    no verdict: E minus D' per seed, and its mean and standard
+                deviation over all the seeds, the new ones apart.
+
+Written to <style_dir>/stage4_report_<variant>_replication, so the two-seed
+report is left as it is.
 """
 from __future__ import annotations
 
@@ -292,14 +308,88 @@ def analyse(scratch: str, seeds: list[str], variant: str = "first10", tag: str =
     return record
 
 
+def meets(rule: Optional[dict], bars: dict) -> Optional[bool]:
+    """One seed against a rule's pass bar, as the rule reads it on two seeds."""
+    if rule is None or "fense_falls" not in rule:
+        return None
+    return bool(rule["gain"] >= bars["go"] - ROUNDING and rule["interval"][0] > 0 and not rule["fense_falls"])
+
+
+def spread(values: list[float]) -> dict:
+    return {"n": len(values), "mean": float(np.mean(values)),
+            "sd": float(np.std(values, ddof=1)) if len(values) > 1 else None}
+
+
+def replicate(record: dict, old: list[str], new: list[str]) -> None:
+    """The verdicts of the old seeds only, and what the plan says of the new ones."""
+    rules_of = {s: record["per_seed"].get(s, {}).get("rules", {}) for s in old + new}
+    old_k0 = [rules_of[s].get("K0") for s in old]
+    record["k0"]["verdict"] = verdict(old_k0, K0_RULE)
+    for family, v in record["families"].items():
+        old_kr = [rules_of[s].get(f"KR-{family}") for s in old]
+        v["verdict"] = verdict(old_kr, KR_RULE)
+        bands = []
+        for s in old:
+            found = next((c for c in record["per_seed"].get(s, {}).get("comparisons", [])
+                          if c["name"] == "B - D'" and c["family"] == family), None)
+            bands.append(found["metrics"]["cider"] if found else None)
+        v["second_question"] = band(bands)
+    passed = {s: meets(rules_of[s].get("K0"), K0_RULE) for s in new}
+    if any(p is None for p in passed.values()):
+        k0_word = None
+    else:
+        n = sum(passed.values())
+        k0_word = ("replicates" if n == len(new) else "replicates with an exception" if n == len(new) - 1
+                   else "does not replicate")
+    kr = {}
+    for family in record["families"]:
+        gains = {s: (rules_of[s].get(f"KR-{family}") or {}).get("gain") for s in old + new}
+        kr[family] = {"gain": gains,
+                      "all": spread([g for g in gains.values() if g is not None]) if all(
+                          g is not None for g in gains.values()) else None,
+                      "new": spread([gains[s] for s in new]) if all(gains[s] is not None for s in new) else None}
+    k0_gains = {s: (rules_of[s].get("K0") or {}).get("gain") for s in old + new}
+    record["replication"] = {
+        "old": old, "new": new,
+        "k0": {"verdict": k0_word, "meets": passed, "gain": k0_gains,
+               "all": spread(list(k0_gains.values())) if all(g is not None for g in k0_gains.values()) else None,
+               "new": spread([k0_gains[s] for s in new]) if all(k0_gains[s] is not None for s in new) else None},
+        "kr": kr}
+
+
+def replication_lines(rep: dict) -> list[str]:
+    def fmt_spread(x):
+        if x is None:
+            return "not read yet"
+        return f"{signed(x['mean'])}" + (f" (sd {x['sd']:.3f})" if x["sd"] is not None else "") + f", {x['n']} seeds"
+
+    new = ", ".join(rep["new"])
+    k0 = rep["k0"]
+    lines = [f"K0-clotho, replication seeds {new} (stage 2's replication rule, picks unchanged): "
+             f"{k0['verdict'] or 'not read yet'}",
+             "  meets the rule: " + "; ".join(f"s{s} {'yes' if m else 'no' if m is not None else '?'}"
+                                              for s, m in k0["meets"].items()),
+             f"  B - A' over all seeds {fmt_spread(k0['all'])}; over the new seeds {fmt_spread(k0['new'])}"]
+    for family, v in rep["kr"].items():
+        lines += [f"KR-{family}, seeds {new} added after the two-seed verdict: no verdict, reported as it is",
+                  "  E - D' per seed: " + "; ".join(f"s{s} {signed(g) if g is not None else '?'}"
+                                                    for s, g in v["gain"].items()),
+                  f"  over all seeds {fmt_spread(v['all'])}; over the new seeds {fmt_spread(v['new'])}"]
+    return lines
+
+
 def table(record: dict) -> str:
     lines = ["Stage 4 report: Clotho-trained captioners on AudioCaps test "
              f"({record['variant']}, seeds {', '.join(record['seeds'])})",
-             f"95% intervals: paired bootstrap over clips, {record['resamples']} resamples, shared within a seed", "",
-             f"K0-clotho (stage 2's rule, B - A'): {record['k0']['verdict'] or 'not read yet'}"]
+             f"95% intervals: paired bootstrap over clips, {record['resamples']} resamples, shared within a seed", ""]
+    rep = record.get("replication")
+    on = f", seeds {', '.join(rep['old'])}" if rep else ""
+    lines.append(f"K0-clotho (stage 2's rule, B - A'{on}): {record['k0']['verdict'] or 'not read yet'}")
     for family, v in record["families"].items():
-        lines.append(f"KR-{family} (stage 3's rule, E - D'): {v['verdict'] or 'not read yet'}; fusion alone against "
-                     f"retrieval alone: {v['second_question'] or 'not read yet'}")
+        lines.append(f"KR-{family} (stage 3's rule, E - D'{on}): {v['verdict'] or 'not read yet'}; fusion alone "
+                     f"against retrieval alone: {v['second_question'] or 'not read yet'}")
+    if rep:
+        lines += ["", *replication_lines(rep)]
     lines.append("")
     for s, result in record["per_seed"].items():
         metrics = [m for m in METRIC_NAMES if any(m in a["scores"] for a in result["arms"].values())]
@@ -356,7 +446,9 @@ def main(argv=None) -> None:
     p.add_argument("--style_dir", default=None, help="Where the picks are [<scratch>/style_prior]")
     p.add_argument("--ac_train_csv", default="data/paper_split/train.csv", help="ds-ac, for the copy rates")
     p.add_argument("--variant", default="first10")
-    p.add_argument("--seeds", nargs="+", default=["42", "1"])
+    p.add_argument("--seeds", nargs="+", default=["42", "1"], help="The seeds the rules read (the plan's two)")
+    p.add_argument("--new_seeds", nargs="+", default=[],
+                   help="Replication seeds, decoded with the picks unchanged (for example 2 3 4)")
     p.add_argument("--k", type=int, default=3, help="Captions in the prompt (the KR runs' K)")
     p.add_argument("--resamples", type=int, default=10000)
     p.add_argument("--seed", type=int, default=0)
@@ -364,14 +456,23 @@ def main(argv=None) -> None:
     args = p.parse_args(argv)
     if args.resamples < 100:
         raise SystemExit(f"--resamples must be 100 or more for a 95% interval (got {args.resamples})")
-    if any(not s.isdigit() for s in args.seeds):
-        raise SystemExit(f"--seeds are whole numbers (got {args.seeds})")
-    record = analyse(args.scratch, args.seeds, args.variant, args.tag, args.style_dir, args.ac_train_csv, args.k,
-                     args.resamples, args.seed)
+    if any(not s.isdigit() for s in args.seeds + args.new_seeds):
+        raise SystemExit(f"seeds are whole numbers (got {args.seeds + args.new_seeds})")
+    if len(args.seeds) != 2:
+        raise SystemExit(f"the plan's rules read two seeds (got --seeds {' '.join(args.seeds)}); give the others "
+                         "with --new_seeds")
+    if set(args.seeds) & set(args.new_seeds) or len(set(args.new_seeds)) != len(args.new_seeds):
+        raise SystemExit(f"--new_seeds must be new, each once (got {args.new_seeds} next to --seeds {args.seeds})")
+    if args.new_seeds and len(args.new_seeds) < 2:
+        raise SystemExit("the replication rule reads at least two new seeds")
+    record = analyse(args.scratch, args.seeds + args.new_seeds, args.variant, args.tag, args.style_dir,
+                     args.ac_train_csv, args.k, args.resamples, args.seed)
+    if args.new_seeds:
+        replicate(record, args.seeds, args.new_seeds)
     text = table(record)
     print(text, end="", flush=True)
     out = Path(args.out) if args.out else (Path(args.style_dir) if args.style_dir else Path(args.scratch) / "style_prior") \
-        / f"stage4_report_{args.variant}"
+        / f"stage4_report_{args.variant}{'_replication' if args.new_seeds else ''}"
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.txt").write_text(text)
     (out / "report.json").write_text(json.dumps(record, indent=2) + "\n")
