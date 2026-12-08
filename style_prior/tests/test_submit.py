@@ -542,5 +542,8 @@ def test_enclap_jobs_need_what_comes_before(scratch):
     run = lambda job: subprocess.run(["bash", str(SUBMIT), job], env={**env, "DRY_RUN": "0"}, capture_output=True,
                                      text=True)
     assert "run style_prior/submit.sh enclap-lms first" in run("enclap-tune").stderr
+    chained = subprocess.run(["bash", str(SUBMIT), "enclap-tune"], env={**env, "DRY_RUN": "1", "AFTER": "123"},
+                             capture_output=True, text=True)
+    assert chained.returncode == 0 and "--dependency=afterok:123" in chained.stdout
     assert "pick the settings first" in run("enclap-confirm").stderr
     assert "nothing is decoded there yet" in run("enclap-fense").stderr

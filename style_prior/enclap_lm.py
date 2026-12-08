@@ -159,7 +159,15 @@ def train(captions_path: str, output_dir: str, tokenizer_name: str = TOKENIZER, 
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     captions = load_captions(captions_path)
     tokenizer = tokenizer or AutoTokenizer.from_pretrained(tokenizer_name)
-    model = AutoModelForCausalLM.from_pretrained(base_model).to(device)
+    model, loading = AutoModelForCausalLM.from_pretrained(base_model, output_loading_info=True)
+    # BART checkpoints keep the decoder under other names than BartForCausalLM; a weight the loading
+    # missed would start from random values. Only the output layer may be missing (it is tied to the
+    # embeddings).
+    missing = [k for k in loading.get("missing_keys", []) if not k.startswith("lm_head")]
+    if missing:
+        raise SystemExit(f"{base_model}: {len(missing)} decoder weights were not found in the checkpoint "
+                         f"(e.g. {missing[:3]}), so they would start untrained")
+    model = model.to(device)
     if model.config.vocab_size != len(tokenizer):
         raise SystemExit(f"{base_model} has {model.config.vocab_size} tokens and {tokenizer_name} has "
                          f"{len(tokenizer)}: they do not share a vocabulary")

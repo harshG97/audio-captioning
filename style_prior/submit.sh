@@ -315,8 +315,9 @@ if [[ $job == enclap-* ]]; then
                            EOS_BIAS="${EOS_BIAS-2 1 -1 -2 -3 -4}" ALPHA=${ALPHA:-0.1}
                     unset TUNED
                     for name in $DATASET $CHECKPOINT; do
-                        [ -f "$LM_ROOT/$name/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || {
-                            echo "no $LM_ROOT/$name: run style_prior/submit.sh enclap-lms first" >&2; exit 1; }
+                        # With AFTER (the LM job), the job itself checks for them when it starts.
+                        [ -f "$LM_ROOT/$name/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || [ -n "${AFTER:-}" ] || {
+                            echo "no $LM_ROOT/$name: run style_prior/submit.sh enclap-lms first (or give AFTER=<its job id>)" >&2; exit 1; }
                     done
                     SHOWN+="|TARGETS|PRIORS|A|B|PUSH|EOS_BIAS|ALPHA" ;;
                 enclap-confirm)

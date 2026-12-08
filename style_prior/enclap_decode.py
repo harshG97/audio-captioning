@@ -234,6 +234,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     lm_dirs = [*args.target_lm, *([args.prior_lm] if "lm" in priors and args.target_lm else [])]
     for lm_dir in lm_dirs:       # every LM is checked before the first caption is decoded
         check_compatible(lm_dir, read_info(lm_dir), model.tokenizer)
+    # The style wanted is the other dataset's; the prior is the LM of the checkpoint's own training captions.
+    for lm_dir in args.target_lm:
+        if read_info(lm_dir).get("set") != args.dataset:
+            raise SystemExit(f"the target LM {lm_dir} learned the '{read_info(lm_dir).get('set')}' captions, not "
+                             f"{args.dataset}'s")
+    if "lm" in priors and args.target_lm and read_info(args.prior_lm).get("set") != args.checkpoint:
+        raise SystemExit(f"the prior LM {args.prior_lm} learned the '{read_info(args.prior_lm).get('set')}' captions, "
+                         f"not those of the {args.checkpoint} checkpoint")
     record = {"weights_sha256": weights_sha, "enclap_commit": model.commit}
     out = args.output_dir
     guard_folder(out, inputs_record(args.checkpoint, record, args.features, args.dataset, args.home_check, sets))

@@ -173,3 +173,18 @@ def test_the_real_tokenizers_share_a_vocabulary():
         pytest.skip("facebook/bart-large and bart-base tokenizers are not in the Hugging Face cache")
     assert lm_format.vocab_fingerprint(large) == lm_format.vocab_fingerprint(base)
     assert enclap_lm.caption_ids(large, "A woman talks nearby as water pours.")[-1] == 2
+
+
+def test_train_refuses_a_base_model_missing_decoder_weights(tmp_path, bart_tokenizer, base_model):
+    import safetensors.torch
+    folder = tmp_path / "broken"
+    weights = safetensors.torch.load_file(str(base_model / "model.safetensors"))
+    broken = {k: v for k, v in weights.items() if "layers.0.fc1" not in k}
+    folder.mkdir()
+    safetensors.torch.save_file(broken, str(folder / "model.safetensors"), metadata={"format": "pt"})
+    (folder / "config.json").write_text((base_model / "config.json").read_text())
+    captions = tmp_path / "c.json"
+    captions.write_text(json.dumps(CAPTIONS))
+    with pytest.raises(SystemExit, match="decoder weights were not found"):
+        enclap_lm.train(str(captions), str(tmp_path / "lm"), base_model=str(folder), device="cpu",
+                        tokenizer=bart_tokenizer)

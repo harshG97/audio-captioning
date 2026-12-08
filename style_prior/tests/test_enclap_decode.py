@@ -454,3 +454,14 @@ def test_other_lms_are_not_mixed_in(grid):
     info_path.write_text(json.dumps({**info, "heldout_loss": 0.5}))       # retrained
     with pytest.raises(SystemExit, match="other language models"):
         ed.main(grid["grid_args"])
+
+
+@needs_enclap
+def test_target_and_prior_are_not_swapped(grid):
+    args = grid["grid_args"]
+    target, prior = args.index("--target_lm") + 1, args.index("--prior_lm") + 1
+    swapped = list(args)
+    swapped[target], swapped[prior] = args[prior], args[target]
+    with pytest.raises(SystemExit, match="learned the 'audiocaps' captions"):
+        ed.main(swapped)
+    assert not (grid["out"] / "home_check.json").exists()
