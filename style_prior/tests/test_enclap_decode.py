@@ -30,6 +30,9 @@ class Tok:
     def batch_decode(self, sequences, skip_special_tokens=True):
         return [" ".join(f"w{i}" for i in s.tolist() if i > 3).capitalize() for s in sequences]
 
+    def get_vocab(self):
+        return {f"w{i}": i for i in range(64)}
+
 
 @pytest.fixture(scope="module")
 def checkpoint():
@@ -336,3 +339,118 @@ def test_results_of_other_inputs_are_not_mixed(setup):
     (setup["home"] / "gate.json").write_text(json.dumps(gate))
     with pytest.raises(SystemExit, match="other inputs"):
         ed.main(setup["args"])
+
+
+# ---------- the fusion ----------
+
+def style_lm(folder: Path, seed: int, info_change=None) -> Path:
+    """A tiny BART decoder as a causal LM, in EnCLAP's layout, with the 64-token vocabulary of the tiny EnCLAP."""
+    from tokenizers import Tokenizer, models, pre_tokenizers, trainers
+    from transformers import BartConfig, BartForCausalLM, PreTrainedTokenizerFast
+    from style_prior import enclap_lm
+    torch.manual_seed(seed)
+    BartForCausalLM(BartConfig(vocab_size=64, d_model=16, decoder_layers=1, decoder_attention_heads=2,
+                               decoder_ffn_dim=32, max_position_embeddings=64, is_decoder=True,
+                               is_encoder_decoder=False, init_std=1.0)).save_pretrained(folder)
+    bpe = Tokenizer(models.BPE(unk_token="<unk>"))
+    bpe.pre_tokenizer = pre_tokenizers.Whitespace()
+    bpe.train_from_iterator(["a dog barks"] * 5, trainers.BpeTrainer(special_tokens=["<s>", "<pad>", "</s>", "<unk>"]))
+    PreTrainedTokenizerFast(tokenizer_object=bpe, pad_token="<pad>").save_pretrained(folder)
+    info = {"set": folder.name, "n_captions": 10, "base_model": "tiny", "epochs": 1, "best_epoch": 1, "seed": seed,
+            "heldout_loss": 1.0, **enclap_lm.layout(Tok()), **(info_change or {})}
+    (folder / "style_lm.json").write_text(json.dumps(info))
+    return folder
+
+
+@pytest.fixture
+def grid(setup, tmp_path):
+    lms = tmp_path / "lms"
+    target, prior = style_lm(lms / "clotho", 1), style_lm(lms / "audiocaps", 2)
+    args = [*setup["args"], "--target_lm", str(target), "--prior", "none", "lm", "--prior_lm", str(prior),
+            "--a", "0.6", "--b", "0.9", "--push", "0", "-1", "--eos_bias", "1", "-1"]
+    return {**setup, "lms": lms, "grid_args": args}
+
+
+@needs_enclap
+def test_the_grid_writes_what_decode_writes(grid):
+    ed.main(grid["grid_args"])
+    out = grid["out"]
+    names = {str(p.relative_to(out)) for p in out.rglob("preds_*.json")}
+    for name in ("evaluation", "validation"):
+        assert {f"base/preds_{name}.json", f"length/preds_{name}_eos1.json", f"length/preds_{name}_eos-1.json",
+                f"mask/preds_{name}_alpha0.1.json", f"clotho/none/preds_{name}_a0_b0.9.json",
+                f"clotho/none/preds_{name}_a0_b0.9_eos-1.json", f"clotho/lm/preds_{name}_a0.6_b0.9.json",
+                f"clotho/lm/preds_{name}_a0.6_b0.9_eos-1.json"} <= names
+    assert len(names) == 16
+    record = json.loads((out / "clotho" / "lm" / "lms.json").read_text())
+    assert record["prior"] == "lm" and record["prior_lm"]["path"].endswith("audiocaps")
+    assert "prior_lm" not in json.loads((out / "clotho" / "none" / "lms.json").read_text())
+    base = json.loads((out / "base" / "preds_evaluation.json").read_text())
+    fused = json.loads((out / "clotho" / "lm" / "preds_evaluation_a0.6_b0.9.json").read_text())
+    assert [p["prediction"] for p in fused.values()] != [p["prediction"] for p in base.values()]
+    longer = json.loads((out / "length" / "preds_evaluation_eos-1.json").read_text())
+    words = lambda preds: sum(len(p["prediction"].split()) for p in preds.values())
+    assert words(longer) >= words(base)
+    for prior, stem in (("none", "a0_b0.9"), ("lm", "a0.6_b0.9")):
+        plain = json.loads((out / "clotho" / prior / f"preds_evaluation_{stem}.json").read_text())
+        pushed = json.loads((out / "clotho" / prior / f"preds_evaluation_{stem}_eos-1.json").read_text())
+        assert words(pushed) >= words(plain) and pushed != plain        # the push is in the fusion
+
+
+@needs_enclap
+def test_the_style_lm_sees_what_enclap_wrote(grid, monkeypatch):
+    from style_prior import fusion
+    contexts = []
+    real_call = fusion.LMScorer.__call__
+
+    def spy(self, input_ids):
+        contexts.append((torch.cat([torch.tensor(self.prefix_ids).expand(input_ids.shape[0], -1),
+                                    input_ids[:, self.suffix_start:]], dim=1), input_ids.clone()))
+        return real_call(self, input_ids)
+    monkeypatch.setattr(fusion.LMScorer, "__call__", spy)
+    args = grid["grid_args"]
+    ed.main([*args[:args.index("--prior")], "--prior", "none", "--b", "0.9", "--push", "0",
+             "--sets", args[args.index("--sets") + 1], *[a for a in args[args.index("--output_dir"):args.index("--target_lm")]]])
+    assert contexts
+    for context, generated in contexts:
+        assert context[:, :2].tolist() == [[2, 0]] * len(context)
+        if generated.shape[1] >= 2:
+            assert torch.equal(context, generated)          # EnCLAP's own [2, 0] and what follows: the same tokens
+
+
+@needs_enclap
+def test_lms_of_another_layout_are_refused(grid):
+    style_lm(grid["lms"] / "gpt2_style", 3, {"layout": None, "prefix_ids": None, "base_prompt": "This audio"})
+    args = grid["grid_args"]
+    bad = [*args[:args.index("--target_lm") + 1], str(grid["lms"] / "gpt2_style"), *args[args.index("--target_lm") + 2:]]
+    with pytest.raises(SystemExit, match="cannot be fused with EnCLAP"):
+        ed.main(bad)
+    style_lm(grid["lms"] / "other_vocab", 4, {"vocab_fingerprint": "0" * 16})
+    bad = [*args[:args.index("--prior_lm") + 1], str(grid["lms"] / "other_vocab"), *args[args.index("--prior_lm") + 2:]]
+    with pytest.raises(SystemExit, match="vocab_fingerprint"):
+        ed.main(bad)
+    assert not (grid["out"] / "home_check.json").exists()        # refused before anything was decoded
+
+
+@needs_enclap
+def test_grid_arguments_are_checked(grid):
+    args = grid["grid_args"]
+    no_prior_lm = [*args[:args.index("--prior_lm")], *args[args.index("--prior_lm") + 2:]]
+    with pytest.raises(SystemExit, match="--prior lm needs --prior_lm"):
+        ed.main(no_prior_lm)
+    style_lm(grid["lms"] / "mask", 5)
+    reserved = [*args[:args.index("--target_lm") + 1], str(grid["lms"] / "mask"), *args[args.index("--target_lm") + 2:]]
+    with pytest.raises(SystemExit, match="distinct names"):
+        ed.main(reserved)
+    with pytest.raises(SystemExit):
+        ed.main([*args, "--prior", "zero"])
+
+
+@needs_enclap
+def test_other_lms_are_not_mixed_in(grid):
+    ed.main(grid["grid_args"])
+    info_path = grid["lms"] / "clotho" / "style_lm.json"
+    info = json.loads(info_path.read_text())
+    info_path.write_text(json.dumps({**info, "heldout_loss": 0.5}))       # retrained
+    with pytest.raises(SystemExit, match="other language models"):
+        ed.main(grid["grid_args"])

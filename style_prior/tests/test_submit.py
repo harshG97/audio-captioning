@@ -16,7 +16,8 @@ CLEARED = ["RUN", "RUN_DIR", "RUNS_DIR", "STYLE_DIR", "EVAL_SETS", "LMS", "BASE_
            "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV",
            "BEATS_CKPT", "VARIANTS", "VARIANT", "SPLIT", "CLOTHO_DIR", "CLOTHO_DATA", "CLOTHO_FEAT_ROOT", "DATASET",
            "DATASET_FEAT_DIR", "HOME_CHECK", "DECODE_OUT", "BY_STYLE", "COMPARE_LMS", "AUDIO_DIR", "CHECK_CSV",
-           "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR", "CHECKPOINT", "ENCLAP_ROOT", "FEATURES", "ENCLAP_ENV", "OUT_TAG", "CONDA_ENV", "DECODE_ARGS"]
+           "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR", "CHECKPOINT", "ENCLAP_ROOT", "FEATURES", "ENCLAP_ENV", "OUT_TAG", "CONDA_ENV", "DECODE_ARGS", "LM_ROOT", "LM_EPOCHS", "A_GRID", "B_GRID", "PUSH_GRID", "PRIOR_LM",
+           "TARGETS", "PRIORS"]
 
 
 @pytest.fixture
@@ -506,3 +507,40 @@ def test_enclap_decode_refuses(scratch):
     env_dry.update(SCRATCH_RECAP=str(scratch), RECAP_ACCOUNT="acct", CHECKPOINT="clotho")
     result = subprocess.run(["bash", str(SUBMIT), "enclap-decode"], env=env_dry, capture_output=True, text=True)
     assert result.returncode != 0 and "enclap-repro first" in result.stderr     # no gate yet
+
+
+def test_enclap_lms_tune_confirm_jobs(scratch):
+    got = settings(submit("enclap-lms", scratch))
+    assert (got["STAGE"], got["LM_ROOT"], got["LM_EPOCHS"]) == ("lms", f"{scratch}/enclap/lms", "3")
+    assert "does not apply" in submit("enclap-lms", scratch, CHECKPOINT="clotho").stderr
+    result = submit("enclap-tune", scratch, CHECKPOINT="audiocaps", SPLIT="test", A="9")
+    got = settings(result)
+    assert (got["STAGE"], got["TARGETS"], got["PRIOR_LM"], got["PRIORS"]) == ("decode", "clotho", "audiocaps", "none lm")
+    assert (got["A"], got["B"], got["PUSH"], got["EOS_BIAS"]) == ("0.3 0.6 0.9", "0.3 0.6 0.9 1.2", "2 1 0 -1 -2 -3",
+                                                                   "2 1 -1 -2 -3 -4")
+    assert got["EVAL_SETS"] == f"validation:{scratch}/clotho/val.csv:val"      # always validation
+    assert got["DECODE_OUT"] == f"{scratch}/enclap/audiocaps/style_prior_clotho_val"
+    assert "--time=16:00:00" in result.stdout.splitlines()[0]
+    wider = settings(submit("enclap-tune", scratch, CHECKPOINT="audiocaps", A_GRID="1.2", EOS_BIAS="3 4"))
+    assert (wider["A"], wider["EOS_BIAS"]) == ("1.2", "3 4")
+    got = settings(submit("enclap-confirm", scratch, CHECKPOINT="clotho"))
+    assert (got["STAGE"], got["TUNED"]) == ("confirm", f"{scratch}/enclap/audiocaps_tuned_enclap-base.json")
+    assert got["CONFIRM_ARGS"] == "--go 0.03 --stop 0.015 --fense_against plain"
+    assert got["EVAL_SETS"] == "evaluation:data/test.csv:test"
+    result = submit("enclap-aac", scratch, CHECKPOINT="clotho", SPLIT="val")
+    assert "style_prior/phoenix_aac.sbatch" in result.stdout and "--gres" not in result.stdout.splitlines()[0]
+    assert "TUNED" not in settings(result)
+    assert settings(submit("enclap-fense", scratch, CHECKPOINT="clotho"))["STAGE"] == "fense"
+
+
+def test_enclap_jobs_need_what_comes_before(scratch):
+    env = {k: v for k, v in os.environ.items() if k not in CLEARED}
+    env.update(SCRATCH_RECAP=str(scratch), RECAP_ACCOUNT="acct", CHECKPOINT="clotho")
+    gate = scratch / "enclap" / "clotho" / "repro" / "gate.json"
+    gate.parent.mkdir(parents=True)
+    gate.write_text("{}")
+    run = lambda job: subprocess.run(["bash", str(SUBMIT), job], env={**env, "DRY_RUN": "0"}, capture_output=True,
+                                     text=True)
+    assert "run style_prior/submit.sh enclap-lms first" in run("enclap-tune").stderr
+    assert "pick the settings first" in run("enclap-confirm").stderr
+    assert "nothing is decoded there yet" in run("enclap-fense").stderr

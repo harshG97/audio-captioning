@@ -408,7 +408,8 @@ def test_runs_in_python_39_without_the_encoders():
 def sbatch(**env_vars):
     env = {k: v for k, v in os.environ.items()
            if k not in ("STAGE", "CHECKPOINT", "FEATURES", "ENCLAP_ROOT", "ENCLAP_DIR", "CKPT_DIR", "DATASET",
-                        "DECODE_OUT", "EVAL_SETS", "CLAP_CKPT")}
+                        "DECODE_OUT", "EVAL_SETS", "CLAP_CKPT", "TARGETS", "PRIORS", "PRIOR_LM", "A", "B", "PUSH",
+                        "EOS_BIAS", "TUNED", "LM_ROOT", "CONFIRM_ARGS")}
     env.update(DRY_RUN="1", **env_vars)
     return subprocess.run(["bash", str(SBATCH)], env=env, cwd=REPO_ROOT, capture_output=True, text=True)
 
@@ -432,3 +433,18 @@ def test_sbatch_dry_run_decode(tmp_path):
     assert result.returncode == 0, result.stderr
     assert f"home check: {tmp_path}/enclap/clotho/repro" in result.stdout
     assert sbatch(STAGE="decode", CHECKPOINT="clotho", SCRATCH_RECAP=str(tmp_path)).returncode != 0
+
+
+def test_sbatch_dry_run_lms_grid_confirm(tmp_path):
+    result = sbatch(STAGE="lms", SCRATCH_RECAP=str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert f"LMs: {tmp_path}/enclap/lms" in result.stdout
+    common = dict(CHECKPOINT="clotho", DATASET="audiocaps", DECODE_OUT=str(tmp_path / "out"),
+                  EVAL_SETS="validation:data/val.csv:val", SCRATCH_RECAP=str(tmp_path))
+    result = sbatch(STAGE="decode", TARGETS="audiocaps", PRIORS="none lm", PRIOR_LM="clotho", A="0.3", B="0.3",
+                    PUSH="0", EOS_BIAS="1", **common)
+    assert result.returncode == 0, result.stderr
+    assert "grid: targets audiocaps  priors none lm (prior LM clotho)" in result.stdout
+    assert sbatch(STAGE="confirm", PRIOR_LM="clotho", **common).returncode != 0          # no TUNED
+    result = sbatch(STAGE="confirm", PRIOR_LM="clotho", TUNED="t.json", **common)
+    assert result.returncode == 0 and "picks: t.json" in result.stdout

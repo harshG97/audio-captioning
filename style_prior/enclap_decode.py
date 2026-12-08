@@ -2,7 +2,8 @@
 
     python -m style_prior.enclap_decode --checkpoint audiocaps --checkpoint_dir <ckpt> --enclap_dir <their repo> \
         --features <enclap features> --home_check <ckpt>/repro --dataset clotho \
-        --sets evaluation:<clotho test.csv>:test --output_dir <ckpt>/style_prior_clotho
+        --sets evaluation:<clotho test.csv>:test --output_dir <ckpt>/style_prior_clotho \
+        [--target_lm <lms>/clotho --prior none lm --prior_lm <lms>/audiocaps --a .. --b .. --push .. --eos_bias ..]
 
 The model and its decoding are theirs (style_prior.enclap_model); the inputs
 are the EnCodec codes and CLAP embeddings style_prior.enclap_features made with
@@ -13,6 +14,9 @@ unchanged:
     inputs.txt              what the results were made with
     home_check.json         the home check passed (home_check_diff.json: the clips that differ, if any)
     base/preds_<set>.json, metrics_<set>.json      plain decoding
+    length/..._eos<bias>    the length control
+    mask/..._alpha<alpha>   the plausibility limit on its own
+    <target LM>/<prior>/..._a<a>_b<b>[_eos<push>]   the fusion (lms.json: the LMs)
 
 Order of work, each step skipped when its result is already there:
   0. the gate: <home_check>/gate.json must say this checkpoint passed its
@@ -24,6 +28,10 @@ Order of work, each step skipped when its result is already there:
      once. If it fails, nothing of the other dataset is decoded.
   2. base: plain decoding of --sets, which are the other dataset's (an
      EnCLAP checkpoint is decoded here on the dataset it was not trained on).
+  3. the length control (--eos_bias), then, with --target_lm, the mask on its
+     own and the fusion grid, as decode.py runs them. The style LMs are
+     style_prior.enclap_lm's, in EnCLAP's layout: they see [2, 0] and then
+     what EnCLAP generated (LMScorer(lm, [2, 0], 2)); a GPT-2 LM is refused.
 
 Captions are kept as their tokenizer writes them (casing and full stop
 included): scoring tokenizes them as it does the references.
@@ -41,9 +49,14 @@ import numpy as np
 import pandas as pd
 
 from data.access_id import build_access_id_column
-from style_prior.decode import differing, guard_folder, parse_sets, score, write_json
+from style_prior.decode import PRIORS, differing, fusion_grid, guard_folder, guard_lms, lm_record, parse_sets, \
+    score, write_json
 from style_prior.enclap_features import DATASETS, SHA256, read_record, sha256
-from style_prior.enclap_model import GENERATION, WEIGHTS, EnClap
+from style_prior.enclap_lm import PREFIX, check_compatible, read_info
+from style_prior.enclap_model import EOS, GENERATION, WEIGHTS, EnClap
+from style_prior.fusion import (EosBiasLogitsProcessor, LMScorer, PlausibleOnlyLogitsProcessor,
+                                PriorSwapLogitsProcessor)
+from style_prior.summarize import fmt, fusion_stem
 
 MAX_DIFFERENT = 0.01        # share of clips whose caption may differ from their evaluate.py's (the plan's bar)
 
@@ -166,11 +179,39 @@ def main(argv: Optional[list[str]] = None) -> None:
     p.add_argument("--train_csv", default=None, help="the checkpoint's training captions, for the copy rate "
                                                      "[<enclap_dir>/csv/<checkpoint>/train.csv]")
     p.add_argument("--output_dir", required=True, type=Path)
+    p.add_argument("--target_lm", nargs="*", default=[], help="Style LM folders of style_prior.enclap_lm (the "
+                                                               "style wanted: the other dataset's)")
+    p.add_argument("--prior", nargs="*", default=["none"], choices=[x for x in PRIORS if x != "zero"],
+                   help="Source prior: none, or lm (the LM given as --prior_lm)")
+    p.add_argument("--prior_lm", default=None, help="The LM of the checkpoint's own training captions")
+    p.add_argument("--a", type=float, nargs="*", default=[0.3], help="Weights of the source prior")
+    p.add_argument("--b", type=float, nargs="*", default=[0.3, 0.6], help="Weights of the target LM")
+    p.add_argument("--alpha", type=float, default=0.1,
+                   help="A token can be chosen only when EnCLAP gives it at least this share of its top token's "
+                        "probability")
+    p.add_argument("--eos_bias", type=float, nargs="*", default=[], help="Length control: values added to the "
+                                                                          "log-probability of ending the caption")
+    p.add_argument("--push", type=float, nargs="*", default=[0.0],
+                   help="Length push inside the fusion (0: none)")
     p.add_argument("--spice", action="store_true", help="Also compute SPICE (slow)")
     p.add_argument("--no_score", action="store_true", help="Write captions only")
     p.add_argument("--device", default=None)
     args = p.parse_args(argv)
 
+    priors = list(dict.fromkeys(args.prior))
+    if any(x < 0 for x in args.a + args.b):
+        raise SystemExit("--a and --b are 0 or more")
+    if "lm" in priors and args.target_lm and not args.prior_lm:
+        raise SystemExit("--prior lm needs --prior_lm")
+    if args.target_lm and not (args.b and priors and args.push):
+        raise SystemExit("--target_lm needs at least one --b, --prior and --push")
+    if not 0.0 < args.alpha <= 1.0:
+        raise SystemExit("--alpha is above 0 and at most 1")
+    pushes = sorted(set(args.push), key=lambda x: (x != 0, -x))      # no push first, then the weakest
+    names = [Path(d.rstrip("/")).name for d in args.target_lm]
+    reserved = {"base", "length", "mask"}
+    if len(set(names)) != len(names) or reserved & set(names):
+        raise SystemExit(f"target LM folders need distinct names other than {sorted(reserved)} (got {names})")
     if args.dataset == args.checkpoint:
         raise SystemExit(f"--dataset is the other dataset; the {args.checkpoint} checkpoint on its own dataset is "
                          "what the gate and the home check decode")
@@ -190,28 +231,76 @@ def main(argv: Optional[list[str]] = None) -> None:
     import torch
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     model = EnClap(args.checkpoint_dir, args.enclap_dir, device)
+    lm_dirs = [*args.target_lm, *([args.prior_lm] if "lm" in priors and args.target_lm else [])]
+    for lm_dir in lm_dirs:       # every LM is checked before the first caption is decoded
+        check_compatible(lm_dir, read_info(lm_dir), model.tokenizer)
     record = {"weights_sha256": weights_sha, "enclap_commit": model.commit}
     out = args.output_dir
     guard_folder(out, inputs_record(args.checkpoint, record, args.features, args.dataset, args.home_check, sets))
 
     home_check(model, args.home_check, args.checkpoint, args.features, out)
 
-    folder = out / "base"
-    folder.mkdir(parents=True, exist_ok=True)
-    for name, csv, split in sets:
-        preds_path, metrics_path = folder / f"preds_{name}.json", folder / f"metrics_{name}.json"
-        if (metrics_path if not args.no_score else preds_path).is_file():
-            print(f"=== skip base / {name} (done)")
-            continue
-        if not preds_path.is_file():
-            print(f"=== base / {name}  {time.strftime('%T')}", flush=True)
-            began = time.time()
-            preds = decode_set(model, args.features, args.dataset, csv, split)
-            took = time.time() - began
-            print(f"    {len(preds)} clips in {took:.0f} s ({took / len(preds):.2f} s per clip)", flush=True)
-            write_json(preds_path, preds)
-        if not args.no_score:
-            score(preds_path, metrics_path, train_csv, args.spice)
+    def run_config(folder: Path, stem: str, label: str, make_processor=None) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, csv, split in sets:
+            suffix = f"_{stem}" if stem else ""
+            preds_path, metrics_path = folder / f"preds_{name}{suffix}.json", folder / f"metrics_{name}{suffix}.json"
+            if (metrics_path if not args.no_score else preds_path).is_file():
+                print(f"=== skip {label} / {name} (done)")
+                continue
+            if not preds_path.is_file():
+                print(f"=== {label} / {name}  {time.strftime('%T')}", flush=True)
+                began = time.time()
+                preds = decode_set(model, args.features, args.dataset, csv, split, make_processor)
+                took = time.time() - began
+                print(f"    {len(preds)} clips in {took:.0f} s ({took / len(preds):.2f} s per clip)", flush=True)
+                write_json(preds_path, preds)
+            if not args.no_score:
+                score(preds_path, metrics_path, train_csv, args.spice)
+
+    # 2. Plain decoding.
+    run_config(out / "base", "", "base")
+
+    # 3. The length control.
+    for bias in sorted(set(args.eos_bias)):
+        if bias != 0:
+            run_config(out / "length", f"eos{fmt(bias)}", f"length control, eos bias {fmt(bias)}",
+                       lambda bias=bias: EosBiasLogitsProcessor(EOS, bias))
+    if not args.target_lm:
+        print(f"=== all done (no target LM given)  {time.strftime('%c')}")
+        return
+
+    # 4. The plausibility limit on its own.
+    run_config(out / "mask", f"alpha{fmt(args.alpha)}", f"allowed tokens only, alpha {fmt(args.alpha)}",
+               lambda: PlausibleOnlyLogitsProcessor(args.alpha, EOS))
+
+    # 5. The fusion.
+    from style_prior.lm_utils import load_style_lm
+    prior_lm = prior_info = None
+    if "lm" in priors:
+        prior_lm, _, prior_info = load_style_lm(args.prior_lm, model.device)
+    for lm_dir, lm_name in zip(args.target_lm, names):
+        target_lm, _, target_info = load_style_lm(lm_dir, model.device)
+        for prior in priors:
+            folder = out / lm_name / prior
+            record = {"target_lm": lm_record(lm_dir, target_info), "prior": prior, "alpha": args.alpha}
+            if prior == "lm":
+                record["prior_lm"] = lm_record(args.prior_lm, prior_info)
+            pairs = fusion_grid(prior, args.a, args.b)
+            if not pairs:
+                print(f"note: nothing to decode for {lm_name} / {prior} with a={args.a} b={args.b}")
+                continue
+            guard_lms(folder, record)
+            for push, (a, b) in ((push, pair) for push in pushes for pair in pairs):    # without a push first
+                def make(a=a, b=b, push=push, prior=prior, target_lm=target_lm):
+                    source = LMScorer(prior_lm, PREFIX, len(PREFIX)) if prior == "lm" else None
+                    target = LMScorer(target_lm, PREFIX, len(PREFIX)) if b > 0 else None
+                    return PriorSwapLogitsProcessor(EOS, target=target, prior=source, a=a, b=b, alpha=args.alpha,
+                                                    eos_bias=push)
+                run_config(folder, fusion_stem(a, b, push),
+                           f"{lm_name} / prior {prior} / a={fmt(a)} b={fmt(b)}" + (f" push={fmt(push)}" if push else ""),
+                           make)
+        del target_lm
     print(f"=== all done  {time.strftime('%c')}")
 
 

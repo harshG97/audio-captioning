@@ -544,6 +544,36 @@ Results: `$SCRATCH_RECAP/enclap/<checkpoint>/style_prior_<other dataset>[_val]/`
 The tests of this part use their classes with a tiny random model: run them
 with `ENCLAP_DIR=$SCRATCH_RECAP/enclap/code` (they are skipped without it).
 
+**Style LMs** (`enclap_lm.py`, job `enclap-lms`, once): our GPT-2 LMs cannot
+be fused with BART's decoder, so two new ones, in EnCLAP's own layout: the
+decoder sees `[2, 0]` (start token, forced bos) and then the caption as
+their training wrote it (`tokenizer(caption)`, casing and punctuation kept,
+eos last). BART-base's decoder trained as a causal LM on each checkpoint's
+own training captions, from their CSVs: `audiocaps` (49,274) and `clotho`
+(19,175, without development clips whose name is also in a scored Clotho
+set). Each records the layout and vocabulary; `enclap_decode.py` refuses an
+LM of another layout, and `decode.py` refuses these.
+
+**Tuning and confirming**, per checkpoint, as stage 4 (the plan's grid both
+ways, stage 2's rule). The target LM is the other dataset's, the prior LM
+the checkpoint's own.
+
+```bash
+style_prior/submit.sh enclap-lms
+CHECKPOINT=audiocaps style_prior/submit.sh enclap-tune           # the grid on Clotho validation
+CHECKPOINT=clotho style_prior/submit.sh enclap-tune              # the grid on AudioCaps validation
+python -m style_prior.tune $SCRATCH_RECAP/enclap/audiocaps/style_prior_clotho_val \
+    --output $SCRATCH_RECAP/enclap/clotho_tuned_enclap-base.json
+python -m style_prior.tune $SCRATCH_RECAP/enclap/clotho/style_prior_audiocaps_val \
+    --output $SCRATCH_RECAP/enclap/audiocaps_tuned_enclap-base.json
+CHECKPOINT=audiocaps style_prior/submit.sh enclap-confirm        # the picks on Clotho evaluation, and the rule
+CHECKPOINT=clotho style_prior/submit.sh enclap-confirm           # the picks on AudioCaps test
+CHECKPOINT=audiocaps style_prior/submit.sh enclap-aac            # and clotho: aac-metrics, confirm.txt again
+```
+
+If a pick sits on an edge of the grid, widen once with `A_GRID`, `B_GRID`,
+`PUSH_GRID` or `EOS_BIAS` on `enclap-tune` (what is decoded already is kept).
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -618,7 +648,8 @@ with `ENCLAP_DIR=$SCRATCH_RECAP/enclap/code` (they are skipped without it).
 | `clotho_run.py` | stage 4: the folder a captioner trained on Clotho reads, and its recipe |
 | `enclap_features.py` | EnCLAP's inputs with its own preprocessing, its test CSVs pointed at them, the gate |
 | `enclap_model.py` | EnCLAP in the `audio` environment: their class with the shim, their inputs and decoding |
-| `enclap_decode.py` | EnCLAP on the other dataset: the gate and the home check first, then decode.py's files |
+| `enclap_decode.py` | EnCLAP on the other dataset: the gate and the home check first, then decode.py's files and grid |
+| `enclap_lm.py` | the style LMs in EnCLAP's layout, and their training captions |
 | `drcap_clap/` | DRCap's CLAP, rebuilt from SLAM-LLM's code (MIT) so its checkpoint loads strictly |
 | `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `phoenix_enclap.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
 | `RESULTS.md` | the results through stage 4 |

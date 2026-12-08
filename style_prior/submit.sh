@@ -50,6 +50,11 @@
 #   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-repro   their evaluate.py on their test set: the gate
 #   CHECKPOINT=audiocaps|clotho [SPLIT=val] style_prior/submit.sh enclap-decode   in the audio environment: the home
 #     check, then plain decoding of the other dataset's test (or validation) set (any GPU)
+#   style_prior/submit.sh enclap-lms                          the two style LMs in EnCLAP's layout (once)
+#   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-tune     the grid on the other dataset's validation set
+#   python -m style_prior.tune $ENCLAP_ROOT/<CHECKPOINT>/style_prior_<other>_val --output $ENCLAP_ROOT/<other>_tuned_enclap-base.json
+#   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-confirm  the picks on its test set, and the rule
+#   CHECKPOINT=audiocaps|clotho [SPLIT=val] style_prior/submit.sh enclap-fense / enclap-aac
 #
 # RUN is a finished run: its folder name under RUNS_DIR ($SCRATCH_RECAP/runs),
 # or a path. Cluster settings are the ones scripts/submit.sh uses
@@ -99,6 +104,12 @@
 #                    enclap-repro: CHECKPOINT (audiocaps or clotho); results in $ENCLAP_ROOT/<CHECKPOINT>/repro/
 #                    enclap-decode: CHECKPOINT, SPLIT [test]; results in
 #                    $ENCLAP_ROOT/<CHECKPOINT>/style_prior_<other dataset>[_val]/ (OUT_TAG as for the clotho jobs)
+#                    enclap-lms: LM_ROOT [$ENCLAP_ROOT/lms]  LM_EPOCHS [3]
+#                    enclap-tune: the target LM is the other dataset's, the prior LM the checkpoint's own;
+#                    A_GRID ["0.3 0.6 0.9"] B_GRID ["0.3 0.6 0.9 1.2"] PUSH_GRID ["2 1 0 -1 -2 -3"]
+#                    EOS_BIAS ["2 1 -1 -2 -3 -4"] (given only to widen once where a pick sits on an edge)
+#                    enclap-confirm: TUNED [$ENCLAP_ROOT/<other dataset>_tuned_enclap-base.json]; the rule is
+#                    stage 2's (--go 0.03 --stop 0.015 --fense_against plain)
 #   OUT_TAG [none]: any clotho or ac job writes to <results folder>_<OUT_TAG> instead, for a second copy of a run
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
 #   AFTER=<job id>   start only after that job ended well (decode after lms)
@@ -165,6 +176,12 @@ jobs:
   enclap-decode   CHECKPOINT=audiocaps|clotho [SPLIT=val]: in the audio environment, their test set decoded
             here must give their captions (the home check); then plain decoding of the other dataset.
             Needs the passed gate. No RUN.
+  enclap-lms      their training captions, and one style LM per dataset in EnCLAP's layout (BART-base's
+            decoder). No RUN. Once.
+  enclap-tune     CHECKPOINT: the plan's grid on the other dataset's validation set (the target LM is the
+            other dataset's, the prior LM the checkpoint's own). Then pick with style_prior.tune.
+  enclap-confirm  CHECKPOINT: the picks (TUNED) on the other dataset's test set, FENSE, and the rule.
+  enclap-fense / enclap-aac   CHECKPOINT [SPLIT=val]: FENSE, or aac-metrics on CPU, of what is decoded there.
 USAGE
 }
 
@@ -206,6 +223,13 @@ case $job in
     enclap-repro) time=01:00:00 ;;
     # The home check (about 1,000 clips) and one set of the other dataset, plain: about 10 minutes.
     enclap-decode) time=01:00:00 ;;
+    # Two BART-base decoders on 47,000 and 18,000 captions, 3 epochs: well under an hour.
+    enclap-lms) time=02:00:00 ;;
+    # The grid: 96 fusion settings, the mask and 6 length points, at about 0.1 to 0.3 s a clip:
+    # about 3 hours on 495 AudioCaps clips, 7 on 1,045 Clotho clips. A job cut off continues.
+    enclap-tune) time=16:00:00 ;;
+    enclap-confirm|enclap-aac) time=03:00:00 ;;
+    enclap-fense) time=00:45:00 ;;
     *) echo "unknown job: $job" >&2; usage >&2; exit 1 ;;
 esac
 
@@ -225,45 +249,97 @@ fi
 SCRATCH_RECAP=${SCRATCH_RECAP:-$HOME/scratch/recap}
 RUNS_DIR=${RUNS_DIR:-$SCRATCH_RECAP/runs}
 if [[ $job == enclap-* ]]; then
-    # No run: EnCLAP's released checkpoints, in their own environment.
-    unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE TUNED AAC_ENV DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS
-    if [ "$job" != enclap-decode ]; then
-        case $GPU in
-            a100*|v100*) ;;
-            *) echo "EnCLAP's environment has torch 1.13, which has no kernels for $GPU cards: RECAP_GPU=a100" >&2; exit 1 ;;
-        esac
-    fi
-    export ENCLAP_ROOT=${ENCLAP_ROOT:-$SCRATCH_RECAP/enclap}
-    if [ "$job" = enclap-decode ]; then
-        case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
-        case ${OUT_TAG:-} in
-            *[!A-Za-z0-9_-]*) echo "OUT_TAG takes letters, digits, _ and - (got $OUT_TAG)" >&2; exit 1 ;;
-        esac
-        SPLIT=${SPLIT:-test}
-        if [ "$CHECKPOINT" = audiocaps ]; then
-            DATASET=clotho data=${CLOTHO_DATA:-$SCRATCH_RECAP/clotho}
-        else
-            DATASET=audiocaps data=${AC_DATA:-data}
-        fi
-        case $SPLIT in
-            test) EVAL_SETS="evaluation:$data/test.csv:test" val='' ;;
-            val) EVAL_SETS="validation:$data/val.csv:val" val=_val ;;
-            *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
-        esac
-        export CHECKPOINT DATASET EVAL_SETS STAGE=decode DECODE_OUT=$ENCLAP_ROOT/$CHECKPOINT/style_prior_$DATASET$val${OUT_TAG:+_$OUT_TAG}
-        f=$ENCLAP_ROOT/$CHECKPOINT/repro/gate.json
-        [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run CHECKPOINT=$CHECKPOINT style_prior/submit.sh enclap-repro first" >&2; exit 1; }
-    elif [ "$job" = enclap-repro ]; then
-        case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
-        export CHECKPOINT STAGE=repro
-    else
-        [ -z "${CHECKPOINT:-}" ] || { echo "enclap-features makes the inputs of both checkpoints: CHECKPOINT does not apply" >&2; exit 1; }
-        unset CHECKPOINT; export STAGE=features
-    fi
-    export SCRATCH_RECAP FEATURES=${FEATURES:-$ENCLAP_ROOT/features}
+    # No run: EnCLAP's released checkpoints. features and repro run in their environment (torch 1.13,
+    # A100 or V100 only); everything else in ours.
+    unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE AAC_ENV DATASET_CACHE_DIR DATASTORE
+    case $job in
+        enclap-features|enclap-repro)
+            unset TUNED CONFIRM_ARGS
+            case $GPU in
+                a100*|v100*) ;;
+                *) echo "EnCLAP's environment has torch 1.13, which has no kernels for $GPU cards: RECAP_GPU=a100" >&2; exit 1 ;;
+            esac ;;
+    esac
+    export SCRATCH_RECAP ENCLAP_ROOT=${ENCLAP_ROOT:-$SCRATCH_RECAP/enclap}
+    export FEATURES=${FEATURES:-$ENCLAP_ROOT/features} LM_ROOT=${LM_ROOT:-$ENCLAP_ROOT/lms}
     stage=enclap script=style_prior/phoenix_enclap.sbatch
     SHOWN="STAGE|SCRATCH_RECAP|ENCLAP_ROOT|FEATURES|CHECKPOINT|ENCLAP_ENV|AUDIO_DIR|AC_DATA|CLOTHO_DIR|CLOTHO_DATA"
-    [ "$job" != enclap-decode ] || SHOWN+="|DATASET|EVAL_SETS|DECODE_OUT|CONDA_ENV|DECODE_ARGS"
+    case $job in
+        enclap-features)
+            [ -z "${CHECKPOINT:-}" ] || { echo "enclap-features makes the inputs of both checkpoints: CHECKPOINT does not apply" >&2; exit 1; }
+            unset CHECKPOINT; export STAGE=features ;;
+        enclap-repro)
+            case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
+            export CHECKPOINT STAGE=repro ;;
+        enclap-lms)
+            [ -z "${CHECKPOINT:-}" ] || { echo "enclap-lms trains the LMs of both datasets: CHECKPOINT does not apply" >&2; exit 1; }
+            unset CHECKPOINT; export STAGE=lms LM_EPOCHS=${LM_EPOCHS:-3}
+            SHOWN+="|LM_ROOT|LM_EPOCHS|CONDA_ENV" ;;
+        *)
+            case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
+            case ${OUT_TAG:-} in
+                *[!A-Za-z0-9_-]*) echo "OUT_TAG takes letters, digits, _ and - (got $OUT_TAG)" >&2; exit 1 ;;
+            esac
+            # The style wanted is the other dataset's; the prior is the LM of the checkpoint's own captions.
+            if [ "$CHECKPOINT" = audiocaps ]; then
+                DATASET=clotho data=${CLOTHO_DATA:-$SCRATCH_RECAP/clotho}
+            else
+                DATASET=audiocaps data=${AC_DATA:-data}
+            fi
+            unset TARGETS PRIORS A B PUSH
+            case $job in
+                enclap-tune) SPLIT=val ;;
+                enclap-confirm) SPLIT=test ;;
+                enclap-decode|enclap-fense|enclap-aac) SPLIT=${SPLIT:-test} ;;
+            esac
+            case $SPLIT in
+                test) EVAL_SETS="evaluation:$data/test.csv:test" val='' ;;
+                val) EVAL_SETS="validation:$data/val.csv:val" val=_val ;;
+                *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
+            esac
+            export CHECKPOINT DATASET EVAL_SETS PRIOR_LM=$CHECKPOINT
+            export DECODE_OUT=$ENCLAP_ROOT/$CHECKPOINT/style_prior_$DATASET$val${OUT_TAG:+_$OUT_TAG}
+            tuned_default=$ENCLAP_ROOT/${DATASET}_tuned_enclap-base.json
+            # The rule of the plan (stage 2's bars, FENSE against plain decoding), fixed before any of this ran.
+            export CONFIRM_ARGS="--go 0.03 --stop 0.015 --fense_against plain"
+            SHOWN+="|DATASET|EVAL_SETS|DECODE_OUT|CONDA_ENV|LM_ROOT|PRIOR_LM"
+            f=$ENCLAP_ROOT/$CHECKPOINT/repro/gate.json
+            [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run CHECKPOINT=$CHECKPOINT style_prior/submit.sh enclap-repro first" >&2; exit 1; }
+            case $job in
+                enclap-decode)
+                    export STAGE=decode; unset TUNED EOS_BIAS ;;
+                enclap-tune)        # the plan's grid, both ways, as stage 4's
+                    # A, B, PUSH and EOS_BIAS can be given, to widen the grid once where a pick sits on an edge.
+                    export STAGE=decode TARGETS=$DATASET PRIORS="none lm" A="${A_GRID:-0.3 0.6 0.9}" \
+                           B="${B_GRID:-0.3 0.6 0.9 1.2}" PUSH="${PUSH_GRID:-2 1 0 -1 -2 -3}" \
+                           EOS_BIAS="${EOS_BIAS-2 1 -1 -2 -3 -4}" ALPHA=${ALPHA:-0.1}
+                    unset TUNED
+                    for name in $DATASET $CHECKPOINT; do
+                        [ -f "$LM_ROOT/$name/style_lm.json" ] || [ "${DRY_RUN:-0}" = 1 ] || {
+                            echo "no $LM_ROOT/$name: run style_prior/submit.sh enclap-lms first" >&2; exit 1; }
+                    done
+                    SHOWN+="|TARGETS|PRIORS|A|B|PUSH|EOS_BIAS|ALPHA" ;;
+                enclap-confirm)
+                    export STAGE=confirm TUNED=${TUNED:-$tuned_default} EOS_BIAS=${EOS_BIAS-2 1 -1 -2 -3 -4} \
+                           ALPHA=${ALPHA:-0.1} BY_STYLE=1 FENSE_DIR=${FENSE_DIR:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/fense}
+                    [ -f "$TUNED" ] || [ "${DRY_RUN:-0}" = 1 ] || {
+                        echo "no $TUNED: pick the settings first (python -m style_prior.tune ${DECODE_OUT}_val --output $TUNED)" >&2; exit 1; }
+                    SHOWN+="|TUNED|EOS_BIAS|ALPHA|FENSE_DIR|CONFIRM_ARGS" ;;
+                enclap-fense)
+                    export STAGE=fense FENSE_DIR=${FENSE_DIR:-${STYLE_DIR:-$SCRATCH_RECAP/style_prior}/fense}
+                    unset TUNED EOS_BIAS
+                    SHOWN+="|FENSE_DIR" ;;
+                enclap-aac)
+                    stage=aac script=style_prior/phoenix_aac.sbatch
+                    export AAC_ENV=${AAC_ENV:-aacm}
+                    unset EOS_BIAS
+                    if [ "$SPLIT" = test ]; then export TUNED=${TUNED:-$tuned_default}; else unset TUNED; fi
+                    SHOWN+="|AAC_ENV|TUNED|CONFIRM_ARGS" ;;
+            esac
+            if [ "$job" = enclap-fense ] || [ "$job" = enclap-aac ]; then
+                [ -d "$DECODE_OUT" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $DECODE_OUT: nothing is decoded there yet" >&2; exit 1; }
+            fi ;;
+    esac
 elif [[ $job == retrieval-* ]]; then
     # No run: the caches belong to a retriever, and every run of its family uses them.
     unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE TUNED AAC_ENV DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS
