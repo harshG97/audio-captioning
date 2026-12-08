@@ -406,7 +406,9 @@ def test_runs_in_python_39_without_the_encoders():
 
 
 def sbatch(**env_vars):
-    env = {k: v for k, v in os.environ.items() if k not in ("STAGE", "CHECKPOINT", "FEATURES", "ENCLAP_ROOT")}
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("STAGE", "CHECKPOINT", "FEATURES", "ENCLAP_ROOT", "ENCLAP_DIR", "CKPT_DIR", "DATASET",
+                        "DECODE_OUT", "EVAL_SETS", "CLAP_CKPT")}
     env.update(DRY_RUN="1", **env_vars)
     return subprocess.run(["bash", str(SBATCH)], env=env, cwd=REPO_ROOT, capture_output=True, text=True)
 
@@ -422,3 +424,11 @@ def test_sbatch_dry_run(tmp_path):
     assert sbatch(STAGE="repro", CHECKPOINT="both").returncode != 0
     assert sbatch(STAGE="repro").returncode != 0
     assert sbatch(STAGE="decode").returncode != 0
+
+
+def test_sbatch_dry_run_decode(tmp_path):
+    result = sbatch(STAGE="decode", CHECKPOINT="clotho", DATASET="audiocaps", DECODE_OUT=str(tmp_path / "out"),
+                    EVAL_SETS="evaluation:data/test.csv:test", SCRATCH_RECAP=str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert f"home check: {tmp_path}/enclap/clotho/repro" in result.stdout
+    assert sbatch(STAGE="decode", CHECKPOINT="clotho", SCRATCH_RECAP=str(tmp_path)).returncode != 0

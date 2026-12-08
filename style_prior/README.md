@@ -480,11 +480,16 @@ transformers 4.29.0, laion-clap 1.1.4, encodec 0.1.1, aac-metrics 0.4.2).
 Torch 1.13 has no kernels for H100 or H200 cards, so its jobs run on A100s.
 Our decoding will run in `audio`: their model loads there with one shim
 (`_expand_mask`, which transformers 4.45 renamed), and gave their caption on a
-test clip. Their scoring needs Java in `enclap`, once, on a login node:
+test clip. Their scoring needs Java in `enclap`. Installing conda-forge's
+openjdk there replaces the env's Python with one whose SQLite needs a newer
+C++ runtime than PACE's gcc module provides, and `aac-metrics` then fails to
+import. So `enclap` borrows the `aacm` env's Java instead, once, on a login node:
 
 ```bash
 conda activate enclap
-conda install -y -c conda-forge openjdk=11     # aac-metrics wants Java 8 to 13
+ln -s ~/.conda/envs/aacm/bin/java "$CONDA_PREFIX/bin/java"     # OpenJDK 11 (aac-metrics wants 8 to 13)
+java -version
+pip install "huggingface_hub==0.25.2"   # their sentence-transformers 2.2.2 needs cached_download, gone from 0.26
 aac-metrics-download
 ```
 
@@ -517,6 +522,27 @@ CHECKPOINT=clotho AFTER=<features job> style_prior/submit.sh enclap-repro
 Results: `$SCRATCH_RECAP/enclap/<checkpoint>/repro/` (`test_ours.csv`,
 `captions.csv`, `evaluate.log`, `gate.json`). Their captions there are what
 our own decoding must give again (the home check) before any fusion runs.
+
+**Decoding** (`enclap_model.py`, `enclap_decode.py`, job `enclap-decode`, in
+`audio`, any card): their model class from their repository (`ENCLAP_DIR`),
+the shim, eager attention, their generation settings (read out of their
+`inference.py` and checked), one clip at a time as their `_infer` does. First
+the home check: their test set decoded here must give the captions their
+`evaluate.py` wrote in `repro/`, on all but at most 1% of the clips, or
+nothing else is decoded. Then plain decoding of the other dataset, into the
+folders and files `decode.py` writes, so `tune.py`, `confirm.py`, `fense.py`,
+`aac` and `summarize.py` read them unchanged. Captions keep their casing and
+full stop; scoring tokenizes them as it does the references.
+
+```bash
+CHECKPOINT=audiocaps style_prior/submit.sh enclap-decode      # Clotho evaluation, plain
+CHECKPOINT=clotho style_prior/submit.sh enclap-decode         # AudioCaps test, plain
+CHECKPOINT=clotho SPLIT=val style_prior/submit.sh enclap-decode
+```
+
+Results: `$SCRATCH_RECAP/enclap/<checkpoint>/style_prior_<other dataset>[_val]/`.
+The tests of this part use their classes with a tiny random model: run them
+with `ENCLAP_DIR=$SCRATCH_RECAP/enclap/code` (they are skipped without it).
 
 ## What the code guarantees
 
@@ -591,6 +617,8 @@ our own decoding must give again (the home check) before any fusion runs.
 | `retrieve.py` | stage 3: the retrievers' checks, DRCap's training caches, the Clotho caches |
 | `clotho_run.py` | stage 4: the folder a captioner trained on Clotho reads, and its recipe |
 | `enclap_features.py` | EnCLAP's inputs with its own preprocessing, its test CSVs pointed at them, the gate |
+| `enclap_model.py` | EnCLAP in the `audio` environment: their class with the shim, their inputs and decoding |
+| `enclap_decode.py` | EnCLAP on the other dataset: the gate and the home check first, then decode.py's files |
 | `drcap_clap/` | DRCap's CLAP, rebuilt from SLAM-LLM's code (MIT) so its checkpoint loads strictly |
 | `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `phoenix_enclap.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
 | `RESULTS.md` | the results through stage 4 |

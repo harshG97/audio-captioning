@@ -16,7 +16,7 @@ CLEARED = ["RUN", "RUN_DIR", "RUNS_DIR", "STYLE_DIR", "EVAL_SETS", "LMS", "BASE_
            "DECODE_FEAT_DIR", "DECODE_CACHE_DIR", "DECODE_LABELS_DIR", "DECODE_TRAIN_CSV",
            "BEATS_CKPT", "VARIANTS", "VARIANT", "SPLIT", "CLOTHO_DIR", "CLOTHO_DATA", "CLOTHO_FEAT_ROOT", "DATASET",
            "DATASET_FEAT_DIR", "HOME_CHECK", "DECODE_OUT", "BY_STYLE", "COMPARE_LMS", "AUDIO_DIR", "CHECK_CSV",
-           "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR", "CHECKPOINT", "ENCLAP_ROOT", "FEATURES", "ENCLAP_ENV"]
+           "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR", "CHECKPOINT", "ENCLAP_ROOT", "FEATURES", "ENCLAP_ENV", "OUT_TAG", "CONDA_ENV", "DECODE_ARGS"]
 
 
 @pytest.fixture
@@ -483,3 +483,26 @@ def test_enclap_jobs_refuse(scratch):
         result = submit("enclap-features", scratch, RECAP_GPU=gpu)
         assert result.returncode != 0 and "torch 1.13" in result.stderr
     assert submit("enclap-features", scratch, RECAP_GPU="v100").returncode == 0
+
+
+def test_enclap_decode_job(scratch):
+    result = submit("enclap-decode", scratch, CHECKPOINT="audiocaps", RECAP_GPU="h200")
+    got = settings(result)
+    assert (got["STAGE"], got["CHECKPOINT"], got["DATASET"]) == ("decode", "audiocaps", "clotho")
+    assert got["EVAL_SETS"] == f"evaluation:{scratch}/clotho/test.csv:test"
+    assert got["DECODE_OUT"] == f"{scratch}/enclap/audiocaps/style_prior_clotho"
+    command = result.stdout.splitlines()[0]
+    assert "--gres=gpu:h200:1" in command and "--time=01:00:00" in command      # the audio environment: any card
+    got = settings(submit("enclap-decode", scratch, CHECKPOINT="clotho", SPLIT="val", OUT_TAG="a100"))
+    assert (got["DATASET"], got["EVAL_SETS"]) == ("audiocaps", "validation:data/val.csv:val")
+    assert got["DECODE_OUT"] == f"{scratch}/enclap/clotho/style_prior_audiocaps_val_a100"
+
+
+def test_enclap_decode_refuses(scratch):
+    assert "set CHECKPOINT" in submit("enclap-decode", scratch).stderr
+    assert "SPLIT is val or test" in submit("enclap-decode", scratch, CHECKPOINT="clotho", SPLIT="train").stderr
+    assert "OUT_TAG" in submit("enclap-decode", scratch, CHECKPOINT="clotho", OUT_TAG="a/b").stderr
+    env_dry = {k: v for k, v in os.environ.items() if k not in CLEARED}
+    env_dry.update(SCRATCH_RECAP=str(scratch), RECAP_ACCOUNT="acct", CHECKPOINT="clotho")
+    result = subprocess.run(["bash", str(SUBMIT), "enclap-decode"], env=env_dry, capture_output=True, text=True)
+    assert result.returncode != 0 and "enclap-repro first" in result.stderr     # no gate yet

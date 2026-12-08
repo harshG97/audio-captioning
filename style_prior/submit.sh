@@ -48,6 +48,8 @@
 # The EnCLAP extension (see README.md, "EnCLAP"), in the enclap environment, on A100s (no RUN):
 #   style_prior/submit.sh enclap-features                     EnCodec and CLAP inputs of every clip it decodes (once)
 #   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-repro   their evaluate.py on their test set: the gate
+#   CHECKPOINT=audiocaps|clotho [SPLIT=val] style_prior/submit.sh enclap-decode   in the audio environment: the home
+#     check, then plain decoding of the other dataset's test (or validation) set (any GPU)
 #
 # RUN is a finished run: its folder name under RUNS_DIR ($SCRATCH_RECAP/runs),
 # or a path. Cluster settings are the ones scripts/submit.sh uses
@@ -95,6 +97,8 @@
 #   enclap-*:        ENCLAP_ROOT [$SCRATCH_RECAP/enclap: code/, checkpoints/, clap/]  FEATURES [$ENCLAP_ROOT/features]
 #                    AUDIO_DIR, AC_DATA [data], CLOTHO_DIR, CLOTHO_DATA as above  ENCLAP_ENV [enclap]
 #                    enclap-repro: CHECKPOINT (audiocaps or clotho); results in $ENCLAP_ROOT/<CHECKPOINT>/repro/
+#                    enclap-decode: CHECKPOINT, SPLIT [test]; results in
+#                    $ENCLAP_ROOT/<CHECKPOINT>/style_prior_<other dataset>[_val]/ (OUT_TAG as for the clotho jobs)
 #   OUT_TAG [none]: any clotho or ac job writes to <results folder>_<OUT_TAG> instead, for a second copy of a run
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
 #   AFTER=<job id>   start only after that job ended well (decode after lms)
@@ -158,6 +162,9 @@ jobs:
             validation and test and Clotho validation and evaluation. No RUN. Once; continues if cut off.
   enclap-repro    CHECKPOINT=audiocaps|clotho: their evaluate.py, unchanged, on their own test set, and the
             gate (CIDEr within 0.03 of the published number). No RUN. After enclap-features.
+  enclap-decode   CHECKPOINT=audiocaps|clotho [SPLIT=val]: in the audio environment, their test set decoded
+            here must give their captions (the home check); then plain decoding of the other dataset.
+            Needs the passed gate. No RUN.
 USAGE
 }
 
@@ -197,6 +204,8 @@ case $job in
     enclap-features) time=02:00:00 ;;
     # About 1,000 clips decoded one at a time with 4 beams, then METEOR and SPICE: under half an hour.
     enclap-repro) time=01:00:00 ;;
+    # The home check (about 1,000 clips) and one set of the other dataset, plain: about 10 minutes.
+    enclap-decode) time=01:00:00 ;;
     *) echo "unknown job: $job" >&2; usage >&2; exit 1 ;;
 esac
 
@@ -218,21 +227,43 @@ RUNS_DIR=${RUNS_DIR:-$SCRATCH_RECAP/runs}
 if [[ $job == enclap-* ]]; then
     # No run: EnCLAP's released checkpoints, in their own environment.
     unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE TUNED AAC_ENV DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS
-    case $GPU in
-        a100*|v100*) ;;
-        *) echo "EnCLAP's environment has torch 1.13, which has no kernels for $GPU cards: RECAP_GPU=a100" >&2; exit 1 ;;
-    esac
-    if [ "$job" = enclap-repro ]; then
+    if [ "$job" != enclap-decode ]; then
+        case $GPU in
+            a100*|v100*) ;;
+            *) echo "EnCLAP's environment has torch 1.13, which has no kernels for $GPU cards: RECAP_GPU=a100" >&2; exit 1 ;;
+        esac
+    fi
+    export ENCLAP_ROOT=${ENCLAP_ROOT:-$SCRATCH_RECAP/enclap}
+    if [ "$job" = enclap-decode ]; then
+        case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
+        case ${OUT_TAG:-} in
+            *[!A-Za-z0-9_-]*) echo "OUT_TAG takes letters, digits, _ and - (got $OUT_TAG)" >&2; exit 1 ;;
+        esac
+        SPLIT=${SPLIT:-test}
+        if [ "$CHECKPOINT" = audiocaps ]; then
+            DATASET=clotho data=${CLOTHO_DATA:-$SCRATCH_RECAP/clotho}
+        else
+            DATASET=audiocaps data=${AC_DATA:-data}
+        fi
+        case $SPLIT in
+            test) EVAL_SETS="evaluation:$data/test.csv:test" val='' ;;
+            val) EVAL_SETS="validation:$data/val.csv:val" val=_val ;;
+            *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
+        esac
+        export CHECKPOINT DATASET EVAL_SETS STAGE=decode DECODE_OUT=$ENCLAP_ROOT/$CHECKPOINT/style_prior_$DATASET$val${OUT_TAG:+_$OUT_TAG}
+        f=$ENCLAP_ROOT/$CHECKPOINT/repro/gate.json
+        [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run CHECKPOINT=$CHECKPOINT style_prior/submit.sh enclap-repro first" >&2; exit 1; }
+    elif [ "$job" = enclap-repro ]; then
         case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
         export CHECKPOINT STAGE=repro
     else
         [ -z "${CHECKPOINT:-}" ] || { echo "enclap-features makes the inputs of both checkpoints: CHECKPOINT does not apply" >&2; exit 1; }
         unset CHECKPOINT; export STAGE=features
     fi
-    export SCRATCH_RECAP ENCLAP_ROOT=${ENCLAP_ROOT:-$SCRATCH_RECAP/enclap}
-    export FEATURES=${FEATURES:-$ENCLAP_ROOT/features}
+    export SCRATCH_RECAP FEATURES=${FEATURES:-$ENCLAP_ROOT/features}
     stage=enclap script=style_prior/phoenix_enclap.sbatch
     SHOWN="STAGE|SCRATCH_RECAP|ENCLAP_ROOT|FEATURES|CHECKPOINT|ENCLAP_ENV|AUDIO_DIR|AC_DATA|CLOTHO_DIR|CLOTHO_DATA"
+    [ "$job" != enclap-decode ] || SHOWN+="|DATASET|EVAL_SETS|DECODE_OUT|CONDA_ENV|DECODE_ARGS"
 elif [[ $job == retrieval-* ]]; then
     # No run: the caches belong to a retriever, and every run of its family uses them.
     unset RUN RUN_DIR DATASET DATASET_FEAT_DIR HOME_CHECK DECODE_OUT BY_STYLE TUNED AAC_ENV DATASET_CACHE_DIR DATASTORE CONFIRM_ARGS
