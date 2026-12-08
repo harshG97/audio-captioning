@@ -142,11 +142,42 @@ def make_captions(enclap_dir, out_dir, exclude_csvs: Sequence[str]) -> dict:
 
 # ---------- training ----------
 
+def load_base(base_model: str):
+    """BART-base's decoder as a causal LM, with every weight from the checkpoint.
+
+    facebook/bart-base is saved as a whole BartModel: its token embeddings are `shared.weight`, which
+    BartForCausalLM does not look for (it wants decoder.embed_tokens.weight), so from_pretrained leaves
+    them, and the output layer tied to them, at random values with only a warning. They are copied from
+    the checkpoint here. Any other weight the loading missed stops the training.
+    """
+    import torch
+    from transformers import AutoModel, AutoModelForCausalLM
+    model, loading = AutoModelForCausalLM.from_pretrained(base_model, output_loading_info=True)
+    missing = [k for k in loading.get("missing_keys", []) if not k.startswith("lm_head")]
+    if any(k.endswith("decoder.embed_tokens.weight") for k in missing):
+        shared = AutoModel.from_pretrained(base_model).get_input_embeddings().weight
+        embeddings = model.get_input_embeddings()
+        if shared.shape != embeddings.weight.shape:
+            raise SystemExit(f"{base_model}: its shared embeddings are {tuple(shared.shape)}, the decoder's "
+                             f"{tuple(embeddings.weight.shape)}")
+        with torch.no_grad():
+            embeddings.weight.copy_(shared)
+        model.tie_weights()
+        missing = [k for k in missing if not k.endswith("decoder.embed_tokens.weight")]
+        print(f"{base_model}: the decoder's token embeddings copied from its shared embeddings")
+    if missing:
+        raise SystemExit(f"{base_model}: {len(missing)} decoder weights were not found in the checkpoint "
+                         f"(e.g. {missing[:3]}), so they would start untrained")
+    output = model.get_output_embeddings()
+    if output is not None and not torch.equal(output.weight, model.get_input_embeddings().weight):
+        raise SystemExit(f"{base_model}: the output layer is not the token embeddings, as BART's is")
+    return model
+
 def train(captions_path: str, output_dir: str, tokenizer_name: str = TOKENIZER, base_model: str = BASE_MODEL,
           epochs: int = 3, batch_size: int = 32, lr: float = 5e-5, warmup: float = 0.06, heldout: float = 0.05,
           max_length: int = 128, seed: int = 0, device=None, tokenizer=None) -> dict:
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
+    from transformers import AutoTokenizer, get_linear_schedule_with_warmup
 
     from style_prior.lm_format import describe, load_captions, set_name
     from style_prior.lm_utils import batches, loss_sum, pad_batch, perplexity, token_nll
@@ -159,15 +190,7 @@ def train(captions_path: str, output_dir: str, tokenizer_name: str = TOKENIZER, 
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     captions = load_captions(captions_path)
     tokenizer = tokenizer or AutoTokenizer.from_pretrained(tokenizer_name)
-    model, loading = AutoModelForCausalLM.from_pretrained(base_model, output_loading_info=True)
-    # BART checkpoints keep the decoder under other names than BartForCausalLM; a weight the loading
-    # missed would start from random values. Only the output layer may be missing (it is tied to the
-    # embeddings).
-    missing = [k for k in loading.get("missing_keys", []) if not k.startswith("lm_head")]
-    if missing:
-        raise SystemExit(f"{base_model}: {len(missing)} decoder weights were not found in the checkpoint "
-                         f"(e.g. {missing[:3]}), so they would start untrained")
-    model = model.to(device)
+    model = load_base(base_model).to(device)
     if model.config.vocab_size != len(tokenizer):
         raise SystemExit(f"{base_model} has {model.config.vocab_size} tokens and {tokenizer_name} has "
                          f"{len(tokenizer)}: they do not share a vocabulary")

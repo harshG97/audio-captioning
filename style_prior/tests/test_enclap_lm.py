@@ -188,3 +188,19 @@ def test_train_refuses_a_base_model_missing_decoder_weights(tmp_path, bart_token
     with pytest.raises(SystemExit, match="decoder weights were not found"):
         enclap_lm.train(str(captions), str(tmp_path / "lm"), base_model=str(folder), device="cpu",
                         tokenizer=bart_tokenizer)
+
+
+def test_a_whole_bart_checkpoint_gives_its_embeddings(tmp_path):
+    """facebook/bart-base is saved as a BartModel: its embeddings are shared.weight, which BartForCausalLM
+    does not load by itself."""
+    from transformers import BartModel
+    torch.manual_seed(1)
+    whole = BartModel(BartConfig(vocab_size=50, d_model=16, encoder_layers=1, decoder_layers=1, encoder_attention_heads=2,
+                                 decoder_attention_heads=2, encoder_ffn_dim=32, decoder_ffn_dim=32,
+                                 max_position_embeddings=64))
+    whole.save_pretrained(tmp_path / "bart")
+    model = enclap_lm.load_base(str(tmp_path / "bart"))
+    assert torch.equal(model.get_input_embeddings().weight, whole.shared.weight)
+    assert torch.equal(model.lm_head.weight, whole.shared.weight)
+    for name, value in whole.decoder.state_dict().items():
+        assert torch.equal(model.model.decoder.state_dict()[name], value), name
