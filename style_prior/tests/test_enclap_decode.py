@@ -465,3 +465,23 @@ def test_target_and_prior_are_not_swapped(grid):
     with pytest.raises(SystemExit, match="learned the 'audiocaps' captions"):
         ed.main(swapped)
     assert not (grid["out"] / "home_check.json").exists()
+
+
+
+@needs_enclap
+def test_a_large_checkpoint_needs_its_own_gate(setup):
+    args = setup["args"]
+    checksums = setup["home"].parent / "checksums.txt"
+    weights = Path(args[args.index("--checkpoint_dir") + 1]) / em.WEIGHTS
+    checksums.write_text(f"{ef.sha256(weights)}  checkpoints/audiocaps/large/pytorch_model.bin\n")
+    large = [*args, "--size", "large", "--checksums", str(checksums)]
+    with pytest.raises(SystemExit, match="not of enclap-large-audiocaps"):      # the base gate does not count
+        ed.main(large)
+    gate = json.loads((setup["home"] / "gate.json").read_text())
+    (setup["home"] / "gate.json").write_text(json.dumps({**gate, "checkpoint": "enclap-large-audiocaps"}))
+    ed.main(large)
+    assert "MODEL=enclap-large-audiocaps" in (setup["out"] / "inputs.txt").read_text().splitlines()
+    assert json.loads((setup["out"] / "home_check.json").read_text())["checkpoint"] == "enclap-large-audiocaps"
+    checksums.write_text(f"{'0' * 64}  checkpoints/audiocaps/large/pytorch_model.bin\n")
+    with pytest.raises(SystemExit, match="not the ones the gate passed"):
+        ed.main(large)

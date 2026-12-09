@@ -17,7 +17,7 @@ CLEARED = ["RUN", "RUN_DIR", "RUNS_DIR", "STYLE_DIR", "EVAL_SETS", "LMS", "BASE_
            "BEATS_CKPT", "VARIANTS", "VARIANT", "SPLIT", "CLOTHO_DIR", "CLOTHO_DATA", "CLOTHO_FEAT_ROOT", "DATASET",
            "DATASET_FEAT_DIR", "HOME_CHECK", "DECODE_OUT", "BY_STYLE", "COMPARE_LMS", "AUDIO_DIR", "CHECK_CSV",
            "CHECK_SPLIT", "PUSH", "TUNED", "FENSE_DIR", "CHECKPOINT", "ENCLAP_ROOT", "FEATURES", "ENCLAP_ENV", "OUT_TAG", "CONDA_ENV", "DECODE_ARGS", "LM_ROOT", "LM_EPOCHS", "A_GRID", "B_GRID", "PUSH_GRID", "PRIOR_LM",
-           "TARGETS", "PRIORS"]
+           "TARGETS", "PRIORS", "SIZE"]
 
 
 @pytest.fixture
@@ -547,3 +547,17 @@ def test_enclap_jobs_need_what_comes_before(scratch):
     assert chained.returncode == 0 and "--dependency=afterok:123" in chained.stdout
     assert "pick the settings first" in run("enclap-confirm").stderr
     assert "nothing is decoded there yet" in run("enclap-fense").stderr
+
+
+
+def test_enclap_large(scratch):
+    got = settings(submit("enclap-repro", scratch, CHECKPOINT="clotho", SIZE="large"))
+    assert (got["STAGE"], got["SIZE"]) == ("repro", "large")
+    got = settings(submit("enclap-tune", scratch, CHECKPOINT="audiocaps", SIZE="large"))
+    assert got["DECODE_OUT"] == f"{scratch}/enclap/audiocaps-large/style_prior_clotho_val" and got["SIZE"] == "large"
+    got = settings(submit("enclap-confirm", scratch, CHECKPOINT="clotho", SIZE="large"))
+    assert got["TUNED"] == f"{scratch}/enclap/audiocaps_tuned_enclap-large.json"
+    assert got["DECODE_OUT"] == f"{scratch}/enclap/clotho-large/style_prior_audiocaps"
+    base = settings(submit("enclap-confirm", scratch, CHECKPOINT="clotho"))
+    assert base["DECODE_OUT"] == f"{scratch}/enclap/clotho/style_prior_audiocaps" and base["SIZE"] == "base"
+    assert "SIZE is base or large" in submit("enclap-tune", scratch, CHECKPOINT="clotho", SIZE="xl").stderr

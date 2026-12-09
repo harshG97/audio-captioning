@@ -574,6 +574,21 @@ CHECKPOINT=audiocaps style_prior/submit.sh enclap-aac            # and clotho: a
 If a pick sits on an edge of the grid, widen once with `A_GRID`, `B_GRID`,
 `PUSH_GRID` or `EOS_BIAS` on `enclap-tune` (what is decoded already is kept).
 
+**EnCLAP-large** (added 2026-12-09, before any fused test decode): the same
+jobs with `SIZE=large`, from the gate on. The features and the style LMs are
+the base ones (same inputs, same BART vocabulary). Its weights are checked
+against their line in `$SCRATCH_RECAP/enclap/checksums.txt`; its results go
+to `$SCRATCH_RECAP/enclap/<checkpoint>-large/` and its picks to
+`<other dataset>_tuned_enclap-large.json`. Gates: AudioCaps 0.803, Clotho
+0.426 (the paper's Tables 1 and 2), within 0.03.
+
+```bash
+CHECKPOINT=audiocaps SIZE=large style_prior/submit.sh enclap-repro
+CHECKPOINT=clotho SIZE=large style_prior/submit.sh enclap-repro
+CHECKPOINT=audiocaps SIZE=large style_prior/submit.sh enclap-tune     # after its gate passed
+CHECKPOINT=clotho SIZE=large style_prior/submit.sh enclap-tune
+```
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the

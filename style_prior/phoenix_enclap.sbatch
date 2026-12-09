@@ -2,7 +2,9 @@
 # The EnCLAP extension, in the enclap environment (EnCLAP's pinned versions; see
 # README.md, "EnCLAP"). Submit through style_prior/submit.sh:
 #   style_prior/submit.sh enclap-features
-#   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-repro
+#   CHECKPOINT=audiocaps|clotho [SIZE=large] style_prior/submit.sh enclap-repro
+# SIZE: base (default) or large. A large checkpoint's results go to
+# ENCLAP_ROOT/<CHECKPOINT>-large/, base's to ENCLAP_ROOT/<CHECKPOINT>/.
 #
 # STAGE=features  EnCodec codes and CLAP embeddings, made with EnCLAP's own
 #                 preprocessing calls (style_prior/enclap_features.py), for
@@ -55,6 +57,9 @@ CLOTHO_DATA=${CLOTHO_DATA:-$SCRATCH_RECAP/clotho}              # val.csv, test.c
 LM_ROOT=${LM_ROOT:-$ENCLAP_ROOT/lms}                           # captions/, audiocaps/, clotho/
 FENSE_DIR=${FENSE_DIR:-$SCRATCH_RECAP/style_prior/fense}       # the two FENSE models
 ALPHA=${ALPHA:-0.1}
+SIZE=${SIZE:-base}                                             # EnCLAP-base or -large
+CHECKSUMS=${CHECKSUMS:-$ENCLAP_ROOT/checksums.txt}             # sha256 of the downloads (the large weights)
+case $SIZE in base|large) ;; *) echo "SIZE is base or large (got $SIZE)" >&2; exit 1 ;; esac
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"      # the repo: the CSV paths are relative to it
 
 echo "stage: $STAGE"
@@ -68,11 +73,13 @@ case $STAGE in
     repro)
         CHECKPOINT=${CHECKPOINT:?set CHECKPOINT to audiocaps or clotho}
         case $CHECKPOINT in audiocaps|clotho) ;; *) echo "CHECKPOINT is audiocaps or clotho (got $CHECKPOINT)" >&2; exit 1 ;; esac
-        CKPT_DIR=${CKPT_DIR:-$ENCLAP_ROOT/checkpoints/$CHECKPOINT/base}
+        CKPT_DIR=${CKPT_DIR:-$ENCLAP_ROOT/checkpoints/$CHECKPOINT/$SIZE}
         THEIR_CSV=$ENCLAP_DIR/csv/$CHECKPOINT/test.csv
-        OUT=$ENCLAP_ROOT/$CHECKPOINT/repro
+        RUN_NAME=$CHECKPOINT; [ "$SIZE" = base ] || RUN_NAME=$CHECKPOINT-$SIZE
+        OUT=$ENCLAP_ROOT/$RUN_NAME/repro
         echo "checkpoint: $CKPT_DIR  their test CSV: $THEIR_CSV  results: $OUT"
-        need+=("$CKPT_DIR/config.json" "$CKPT_DIR/pytorch_model.bin" "$THEIR_CSV" "$FEATURES/features.txt") ;;
+        need+=("$CKPT_DIR/config.json" "$CKPT_DIR/pytorch_model.bin" "$THEIR_CSV" "$FEATURES/features.txt")
+        [ "$SIZE" = base ] || need+=("$CHECKSUMS") ;;
     lms)
         echo "LMs: $LM_ROOT  (excluded from the Clotho LM: their valid and test clips, and $CLOTHO_DATA/val.csv, test.csv)"
         need+=("$ENCLAP_DIR/csv/audiocaps/train.csv" "$ENCLAP_DIR/csv/clotho/train.csv" "$ENCLAP_DIR/csv/clotho/valid.csv"
@@ -80,8 +87,9 @@ case $STAGE in
     decode|confirm|fense)
         CHECKPOINT=${CHECKPOINT:?set CHECKPOINT to audiocaps or clotho}
         case $CHECKPOINT in audiocaps|clotho) ;; *) echo "CHECKPOINT is audiocaps or clotho (got $CHECKPOINT)" >&2; exit 1 ;; esac
-        CKPT_DIR=${CKPT_DIR:-$ENCLAP_ROOT/checkpoints/$CHECKPOINT/base}
-        HOME_DIR=$ENCLAP_ROOT/$CHECKPOINT/repro
+        CKPT_DIR=${CKPT_DIR:-$ENCLAP_ROOT/checkpoints/$CHECKPOINT/$SIZE}
+        RUN_NAME=$CHECKPOINT; [ "$SIZE" = base ] || RUN_NAME=$CHECKPOINT-$SIZE      # base keeps its first folders
+        HOME_DIR=$ENCLAP_ROOT/$RUN_NAME/repro
         DATASET=${DATASET:?set DATASET (the other dataset)}
         DECODE_OUT=${DECODE_OUT:?set DECODE_OUT (the results folder)}
         EVAL_SETS=${EVAL_SETS:?set EVAL_SETS (name:csv:split)}
@@ -89,6 +97,7 @@ case $STAGE in
         need+=("$CKPT_DIR/pytorch_model.bin" "$HOME_DIR/gate.json" "$HOME_DIR/test_ours.csv" "$HOME_DIR/captions.csv"
                "$FEATURES/features.txt")
         for spec in $EVAL_SETS; do need+=("$(echo "$spec" | cut -d: -f2)"); done
+        [ "$SIZE" = base ] || need+=("$CHECKSUMS")
         if [ -n "${TARGETS:-}" ]; then
             echo "grid: targets $TARGETS  priors $PRIORS (prior LM $PRIOR_LM)  a $A  b $B  push $PUSH  eos bias ${EOS_BIAS:-none}  alpha $ALPHA"
             for name in $TARGETS $PRIOR_LM; do need+=("$LM_ROOT/$name/style_lm.json"); done
@@ -146,9 +155,10 @@ for d in sys.argv[1:]:
     print(f\"{i['set']}: {i['n_captions']} captions, held-out perplexity {i['heldout_perplexity']} (epoch {i['best_epoch']})\")" \
         "$LM_ROOT/audiocaps" "$LM_ROOT/clotho"
 elif [ "$STAGE" = fense ]; then
-    python -m style_prior.fense "$ENCLAP_ROOT/$CHECKPOINT" --output_dir "$DECODE_OUT" --models_dir "$FENSE_DIR"
+    python -m style_prior.fense "$ENCLAP_ROOT/$RUN_NAME" --output_dir "$DECODE_OUT" --models_dir "$FENSE_DIR"
 elif [ "$STAGE" = decode ] || [ "$STAGE" = confirm ]; then
-    base=(python -m style_prior.enclap_decode --checkpoint "$CHECKPOINT" --checkpoint_dir "$CKPT_DIR"
+    base=(python -m style_prior.enclap_decode --checkpoint "$CHECKPOINT" --size "$SIZE" --checkpoint_dir "$CKPT_DIR"
+          --checksums "$CHECKSUMS"
           --enclap_dir "$ENCLAP_DIR" --features "$FEATURES" --home_check "$HOME_DIR" --dataset "$DATASET"
           --output_dir "$DECODE_OUT" --alpha "$ALPHA")
     # shellcheck disable=SC2206
@@ -187,14 +197,14 @@ elif [ "$STAGE" = decode ] || [ "$STAGE" = confirm ]; then
         "${base[@]}"
     fi
     echo "=== summary  $(date +%T)"
-    python -m style_prior.summarize "$ENCLAP_ROOT/$CHECKPOINT" --output_dir "$DECODE_OUT"
+    python -m style_prior.summarize "$ENCLAP_ROOT/$RUN_NAME" --output_dir "$DECODE_OUT"
     if [ "$STAGE" = confirm ]; then
         echo "=== by reference style, with intervals  $(date +%T)"
-        python -m style_prior.by_style "$ENCLAP_ROOT/$CHECKPOINT" --output_dir "$DECODE_OUT"
+        python -m style_prior.by_style "$ENCLAP_ROOT/$RUN_NAME" --output_dir "$DECODE_OUT"
         # FENSE needs two models from the internet. Without them the CIDEr tables below still stand.
         echo "=== FENSE  $(date +%T)"
         fense_failed=0
-        python -m style_prior.fense "$ENCLAP_ROOT/$CHECKPOINT" --output_dir "$DECODE_OUT" --models_dir "$FENSE_DIR" \
+        python -m style_prior.fense "$ENCLAP_ROOT/$RUN_NAME" --output_dir "$DECODE_OUT" --models_dir "$FENSE_DIR" \
             || fense_failed=1
         echo "=== the picks against what they have to beat  $(date +%T)"
         # shellcheck disable=SC2086
@@ -217,7 +227,8 @@ else
         --save_path "$OUT/captions.csv") 2>&1 | tee "$OUT/evaluate.log"
     echo "=== the gate  $(date +%T)"
     cd "$REPO"
-    python -m style_prior.enclap_features gate --checkpoint "$CHECKPOINT" --checkpoint_dir "$CKPT_DIR" \
+    python -m style_prior.enclap_features gate --checkpoint "$CHECKPOINT" --size "$SIZE" --checkpoint_dir "$CKPT_DIR" \
+        --checksums "$CHECKSUMS" \
         --clap_ckpt "$CLAP_CKPT" --test_csv "$OUT/test_ours.csv" --captions "$OUT/captions.csv" \
         --log "$OUT/evaluate.log" --features "$FEATURES" --enclap_dir "$ENCLAP_DIR" --out "$OUT/gate.json"
 fi

@@ -8,7 +8,7 @@ and librosa are imported when the features are made. See README.md, "EnCLAP".
         --enclap_dir <their repo> --set audiocaps:test:data/test.csv:<AudioCaps audio> ...
     python -m style_prior.enclap_features gate-csv --theirs <their test.csv> --dataset audiocaps \
         --features <features> --out <test_ours.csv>
-    python -m style_prior.enclap_features gate --checkpoint audiocaps --checkpoint_dir <ckpt> \
+    python -m style_prior.enclap_features gate --checkpoint audiocaps --size base --checkpoint_dir <ckpt> \
         --clap_ckpt <.pt> --test_csv <test_ours.csv> --captions <their captions> --log <their log> \
         --features <features> --enclap_dir <their repo> --out <gate.json>
 
@@ -40,7 +40,9 @@ name. Stops if a clip of theirs is not among ours, or matches two of ours.
 
 gate: reads the score their evaluate.py printed (aac-metrics' CIDEr-D) and
 writes gate.json: the published number, ours, and whether they are within
-TOLERANCE. Checks first that the checkpoint and CLAP are the ones downloaded,
+TOLERANCE. Checks first that the checkpoint and CLAP are the ones downloaded
+(base: the sha256 pinned below; large: the line of checksums.txt, written when
+they were downloaded),
 and that their captions cover every clip of the CSV. Exit status 1 if the gate
 fails: nothing after it may run for that checkpoint.
 """
@@ -72,11 +74,13 @@ BANDWIDTH = 12.0          # kbps: all 16 codebooks of the 24 kHz model
 CLAP_RATE = 48000
 SEED = 0
 
-# CIDEr of EnCLAP-base in its paper (arXiv 2401.17690): Table 1 (AudioCaps test)
-# and Table 2 (Clotho evaluation, trained on Clotho only).
-PUBLISHED = {"audiocaps": 0.780, "clotho": 0.461}
+# CIDEr of EnCLAP in its paper (arXiv 2401.17690): Table 1 (AudioCaps test) and
+# Table 2 (Clotho evaluation, trained on Clotho only), for each size.
+SIZES = ("base", "large")
+PUBLISHED = {("audiocaps", "base"): 0.780, ("clotho", "base"): 0.461,
+             ("audiocaps", "large"): 0.803, ("clotho", "large"): 0.426}
 TOLERANCE = 0.03          # fixed in enclap-extension-plan.md before any decode
-# sha256 of what was downloaded (enclap-extension-plan.md, checksums.txt on PACE)
+# sha256 of what was downloaded (enclap-extension-plan.md, checksums.txt on PACE); the base weights
 SHA256 = {
     "audiocaps": "2b5d868f2b1595f563790518b112f51dcfb3a345fe07f2b9ff20e017e324b0af",
     "clotho": "e8de649a3ea8d2d70a35724b60ff7fac4be7ab34ecb4628ddc85b90365553722",
@@ -84,6 +88,38 @@ SHA256 = {
 }
 WEIGHTS = "pytorch_model.bin"
 
+
+def label(checkpoint: str, size: str) -> str:
+    return f"enclap-{size}-{checkpoint}"
+
+
+def default_checksums(checkpoint_dir) -> Optional[Path]:
+    """<root>/checksums.txt for a checkpoint folder <root>/checkpoints/<checkpoint>/<size>, as given (links not
+    followed: the file sits beside the folders as the download made them)."""
+    parents = Path(checkpoint_dir).absolute().parents
+    return parents[2] / "checksums.txt" if len(parents) > 2 else None
+
+
+def expected_sha256(checkpoint: str, size: str, checksums=None) -> str:
+    """The sha256 the weights had when downloaded: pinned here for base, read from checksums.txt for large
+    (its line for checkpoints/<checkpoint>/<size>/pytorch_model.bin)."""
+    if size == "base":
+        return SHA256[checkpoint]
+    if size not in SIZES:
+        raise SystemExit(f"size is one of {SIZES} (got {size!r})")
+    if checksums is None or not Path(checksums).is_file():
+        raise SystemExit(f"no checksums file ({checksums}): the sha256 of the {size} weights comes from it")
+    tail = f"{checkpoint}/{size}/{WEIGHTS}"
+    found = set()
+    for line in Path(checksums).read_text().splitlines():
+        parts = line.replace("*", " ").split()
+        digests = [p for p in parts if len(p) == 64 and all(c in "0123456789abcdef" for c in p.lower())]
+        paths = [p for p in parts if p not in digests]
+        if len(digests) == 1 and paths and paths[-1].endswith(tail):
+            found.add(digests[0].lower())
+    if len(found) != 1:
+        raise SystemExit(f"{checksums} has {len(found)} sha256 for {tail}; it needs exactly one")
+    return found.pop()
 Clip = Tuple[str, str]                                   # (access id, audio file)
 Encoder = Callable[[str], Tuple[np.ndarray, np.ndarray]]  # audio file -> (codes, clap)
 
@@ -322,8 +358,8 @@ def read_scores(log) -> Dict[str, float]:
     return found
 
 
-def verdict(checkpoint: str, ours: float) -> Dict[str, object]:
-    published = PUBLISHED[checkpoint]
+def verdict(checkpoint: str, ours: float, size: str = "base") -> Dict[str, object]:
+    published = PUBLISHED[(checkpoint, size)]
     difference = ours - published
     return {"published": published, "ours": round(ours, 4), "difference": round(difference, 4),
             "tolerance": TOLERANCE, "passed": bool(abs(difference) <= TOLERANCE + 1e-9)}
@@ -344,16 +380,18 @@ def check_captions(test_csv, captions) -> int:
 
 def run_gate(args) -> int:
     weights = Path(args.checkpoint_dir) / WEIGHTS
-    for name, path in ((args.checkpoint, weights), ("clap", Path(args.clap_ckpt))):
+    want = expected_sha256(args.checkpoint, args.size, args.checksums)
+    for name, path, digest in ((label(args.checkpoint, args.size), weights, want),
+                               ("clap", Path(args.clap_ckpt), SHA256["clap"])):
         if not path.is_file():
             raise SystemExit(f"no {path}")
-        if sha256(path) != SHA256[name]:
+        if sha256(path) != digest:
             raise SystemExit(f"{path} is not the {name} checkpoint downloaded (sha256 differs)")
     clips_scored = check_captions(args.test_csv, args.captions)
     scores = read_scores(args.log)
-    gate = {"checkpoint": f"enclap-base-{args.checkpoint}", "metric": "CIDEr-D (aac-metrics, their evaluate.py)",
-            **verdict(args.checkpoint, scores["cider_d"]), "clips": clips_scored, "scores": scores,
-            "test_csv": str(args.test_csv), "captions": str(args.captions), "weights_sha256": SHA256[args.checkpoint],
+    gate = {"checkpoint": label(args.checkpoint, args.size), "metric": "CIDEr-D (aac-metrics, their evaluate.py)",
+            **verdict(args.checkpoint, scores["cider_d"], args.size), "clips": clips_scored, "scores": scores,
+            "test_csv": str(args.test_csv), "captions": str(args.captions), "weights_sha256": want,
             "clap_sha256": SHA256["clap"], "enclap_commit": commit_of(args.enclap_dir),
             "features": str(args.features), "features_made_with": read_record(Path(args.features) / "features.txt")}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -383,7 +421,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument("--out", required=True)
     r = sub.add_parser("gate", help="their score against the published one")
     r.add_argument("--checkpoint", required=True, choices=DATASETS)
+    r.add_argument("--size", default="base", choices=SIZES)
     r.add_argument("--checkpoint_dir", required=True)
+    r.add_argument("--checksums", default=None, help="sha256 lines of the downloads [<checkpoint_dir>/../../../"
+                                                     "checksums.txt]; used for large")
     r.add_argument("--clap_ckpt", required=True)
     r.add_argument("--test_csv", required=True)
     r.add_argument("--captions", required=True)
@@ -414,6 +455,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         counts = gate_csv(args.theirs, args.dataset, args.features, args.out)
         print(f"{args.out}: {counts['clips']} clips of {args.theirs}, features of {args.dataset} {counts['split']}")
         return 0
+    if args.checksums is None:
+        args.checksums = default_checksums(args.checkpoint_dir)
     return run_gate(args)
 
 

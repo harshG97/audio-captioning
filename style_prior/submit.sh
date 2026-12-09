@@ -53,6 +53,7 @@
 #   style_prior/submit.sh enclap-lms                          the two style LMs in EnCLAP's layout (once)
 #   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-tune     the grid on the other dataset's validation set
 #   python -m style_prior.tune $ENCLAP_ROOT/<CHECKPOINT>/style_prior_<other>_val --output $ENCLAP_ROOT/<other>_tuned_enclap-base.json
+#   SIZE=large with any of these: EnCLAP-large instead of base (folders <CHECKPOINT>-large, picks ..._enclap-large.json)
 #   CHECKPOINT=audiocaps|clotho style_prior/submit.sh enclap-confirm  the picks on its test set, and the rule
 #   CHECKPOINT=audiocaps|clotho [SPLIT=val] style_prior/submit.sh enclap-fense / enclap-aac
 #
@@ -108,7 +109,7 @@
 #                    enclap-tune: the target LM is the other dataset's, the prior LM the checkpoint's own;
 #                    A_GRID ["0.3 0.6 0.9"] B_GRID ["0.3 0.6 0.9 1.2"] PUSH_GRID ["2 1 0 -1 -2 -3"]
 #                    EOS_BIAS ["2 1 -1 -2 -3 -4"] (given only to widen once where a pick sits on an edge)
-#                    enclap-confirm: TUNED [$ENCLAP_ROOT/<other dataset>_tuned_enclap-base.json]; the rule is
+#                    enclap-confirm: TUNED [$ENCLAP_ROOT/<other dataset>_tuned_enclap-<SIZE>.json]; the rule is
 #                    stage 2's (--go 0.03 --stop 0.015 --fense_against plain)
 #   OUT_TAG [none]: any clotho or ac job writes to <results folder>_<OUT_TAG> instead, for a second copy of a run
 #   CLOTHO_DATA [$SCRATCH_RECAP/clotho]  CLOTHO_FEAT_ROOT [$SCRATCH_RECAP/features_beats_clotho]
@@ -264,13 +265,17 @@ if [[ $job == enclap-* ]]; then
     export FEATURES=${FEATURES:-$ENCLAP_ROOT/features} LM_ROOT=${LM_ROOT:-$ENCLAP_ROOT/lms}
     stage=enclap script=style_prior/phoenix_enclap.sbatch
     SHOWN="STAGE|SCRATCH_RECAP|ENCLAP_ROOT|FEATURES|CHECKPOINT|ENCLAP_ENV|AUDIO_DIR|AC_DATA|CLOTHO_DIR|CLOTHO_DATA"
+    # EnCLAP-base or -large. Base keeps the folders it was first decoded into; large gets <checkpoint>-large.
+    SIZE=${SIZE:-base}
+    case $SIZE in base|large) ;; *) echo "SIZE is base or large (got $SIZE)" >&2; exit 1 ;; esac
+    run_name=${CHECKPOINT:-}; [ "$SIZE" = base ] || run_name=${CHECKPOINT:-}-$SIZE
     case $job in
         enclap-features)
             [ -z "${CHECKPOINT:-}" ] || { echo "enclap-features makes the inputs of both checkpoints: CHECKPOINT does not apply" >&2; exit 1; }
             unset CHECKPOINT; export STAGE=features ;;
         enclap-repro)
             case ${CHECKPOINT:-} in audiocaps|clotho) ;; *) echo "set CHECKPOINT to audiocaps or clotho (got '${CHECKPOINT:-}')" >&2; exit 1 ;; esac
-            export CHECKPOINT STAGE=repro ;;
+            export CHECKPOINT SIZE STAGE=repro; SHOWN+="|SIZE" ;;
         enclap-lms)
             [ -z "${CHECKPOINT:-}" ] || { echo "enclap-lms trains the LMs of both datasets: CHECKPOINT does not apply" >&2; exit 1; }
             unset CHECKPOINT; export STAGE=lms LM_EPOCHS=${LM_EPOCHS:-3}
@@ -298,13 +303,15 @@ if [[ $job == enclap-* ]]; then
                 *) echo "SPLIT is val or test (got $SPLIT)" >&2; exit 1 ;;
             esac
             export CHECKPOINT DATASET EVAL_SETS PRIOR_LM=$CHECKPOINT
-            export DECODE_OUT=$ENCLAP_ROOT/$CHECKPOINT/style_prior_$DATASET$val${OUT_TAG:+_$OUT_TAG}
-            tuned_default=$ENCLAP_ROOT/${DATASET}_tuned_enclap-base.json
+            export SIZE DECODE_OUT=$ENCLAP_ROOT/$run_name/style_prior_$DATASET$val${OUT_TAG:+_$OUT_TAG}
+            tuned_default=$ENCLAP_ROOT/${DATASET}_tuned_enclap-$SIZE.json
             # The rule of the plan (stage 2's bars, FENSE against plain decoding), fixed before any of this ran.
             export CONFIRM_ARGS="--go 0.03 --stop 0.015 --fense_against plain"
             SHOWN+="|DATASET|EVAL_SETS|DECODE_OUT|CONDA_ENV|LM_ROOT|PRIOR_LM"
-            f=$ENCLAP_ROOT/$CHECKPOINT/repro/gate.json
-            [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || { echo "no $f: run CHECKPOINT=$CHECKPOINT style_prior/submit.sh enclap-repro first" >&2; exit 1; }
+            SHOWN+="|SIZE"
+            f=$ENCLAP_ROOT/$run_name/repro/gate.json
+            [ -f "$f" ] || [ "${DRY_RUN:-0}" = 1 ] || {
+                echo "no $f: run CHECKPOINT=$CHECKPOINT SIZE=$SIZE style_prior/submit.sh enclap-repro first" >&2; exit 1; }
             case $job in
                 enclap-decode)
                     export STAGE=decode; unset TUNED EOS_BIAS ;;

@@ -1,4 +1,4 @@
-"""Decode an EnCLAP-base checkpoint on the other dataset, in the `audio` environment.
+"""Decode an EnCLAP checkpoint (base or large) on the other dataset, in the `audio` environment.
 
     python -m style_prior.enclap_decode --checkpoint audiocaps --checkpoint_dir <ckpt> --enclap_dir <their repo> \
         --features <enclap features> --home_check <ckpt>/repro --dataset clotho \
@@ -51,7 +51,8 @@ import pandas as pd
 from data.access_id import build_access_id_column
 from style_prior.decode import PRIORS, differing, fusion_grid, guard_folder, guard_lms, lm_record, parse_sets, \
     score, write_json
-from style_prior.enclap_features import DATASETS, SHA256, read_record, sha256
+from style_prior.enclap_features import DATASETS, SIZES, default_checksums, expected_sha256, read_record, sha256
+from style_prior.enclap_features import label as model_label
 from style_prior.enclap_lm import PREFIX, check_compatible, read_info
 from style_prior.enclap_model import EOS, GENERATION, WEIGHTS, EnClap
 from style_prior.fusion import (EosBiasLogitsProcessor, LMScorer, PlausibleOnlyLogitsProcessor,
@@ -87,25 +88,25 @@ def require_features(features: Path, dataset: str, split: str, clip_ids) -> None
                          "run style_prior.enclap_features for them")
 
 
-def read_gate(home: Path, checkpoint: str, weights_sha: str, features: Path) -> dict:
+def read_gate(home: Path, name: str, weights_sha: str, expected_sha: str, features: Path) -> dict:
     """The gate must have passed for this checkpoint, these weights and these features."""
     path = home / "gate.json"
     if not path.is_file():
         raise SystemExit(f"no {path}: run the reproduction gate (submit.sh enclap-repro) first")
     gate = json.loads(path.read_text())
-    if gate.get("checkpoint") != f"enclap-base-{checkpoint}":
-        raise SystemExit(f"{path} is the gate of {gate.get('checkpoint')}, not of enclap-base-{checkpoint}")
+    if gate.get("checkpoint") != name:
+        raise SystemExit(f"{path} is the gate of {gate.get('checkpoint')}, not of {name}")
     if gate.get("passed") is not True:
         raise SystemExit(f"{path}: the gate failed (CIDEr {gate.get('ours')} against {gate.get('published')}); "
                          "nothing is decoded with this checkpoint until the cause is found")
-    if weights_sha != SHA256[checkpoint] or gate.get("weights_sha256") != weights_sha:
+    if weights_sha != expected_sha or gate.get("weights_sha256") != weights_sha:
         raise SystemExit(f"the weights are not the ones the gate passed with (sha256 {weights_sha})")
     if gate.get("features_made_with") != read_record(features / "features.txt"):
         raise SystemExit(f"{features} holds other features than the gate was run with")
     return gate
 
 
-def home_check(model: EnClap, home: Path, checkpoint: str, features: Path, out: Path) -> None:
+def home_check(model: EnClap, home: Path, checkpoint: str, features: Path, out: Path, name: str) -> None:
     """Their test set, decoded plain here, against the captions their evaluate.py wrote."""
     marker = out / "home_check.json"
     if marker.is_file():
@@ -138,14 +139,14 @@ def home_check(model: EnClap, home: Path, checkpoint: str, features: Path, out: 
         raise SystemExit(f"STOPPED: plain decoding here gives other captions than their evaluate.py for {differ} of "
                          f"{len(ids)} clips (allowed {MAX_DIFFERENT:.0%}); see {out}/home_check_diff.json. Nothing "
                          "of the other dataset was decoded.")
-    write_json(marker, {"checkpoint": f"enclap-base-{checkpoint}", "clips": len(ids), "differ": differ,
+    write_json(marker, {"checkpoint": name, "clips": len(ids), "differ": differ,
                         "allowed": MAX_DIFFERENT, "test_csv": str(home / "test_ours.csv")})
 
 
-def inputs_record(checkpoint: str, record: dict, features: Path, dataset: str, home: Path,
+def inputs_record(name: str, record: dict, features: Path, dataset: str, home: Path,
                   sets: list[tuple[str, str, str]]) -> str:
     made = read_record(features / "features.txt")
-    lines = [f"MODEL=enclap-base-{checkpoint}", f"WEIGHTS_SHA256={record['weights_sha256']}",
+    lines = [f"MODEL={name}", f"WEIGHTS_SHA256={record['weights_sha256']}",
              f"ENCLAP_COMMIT={record['enclap_commit']}", f"FEATURES={features}",
              "FEATURES_MADE_WITH=" + " ".join(f"{k}={v}" for k, v in sorted(made.items())),
              f"DATASET={dataset}", f"HOME_CHECK={home}"]
@@ -167,9 +168,12 @@ def decode_set(model: EnClap, features: Path, dataset: str, csv: str, split: str
 
 
 def main(argv: Optional[list[str]] = None) -> None:
-    p = argparse.ArgumentParser(description="Decode an EnCLAP-base checkpoint on the other dataset.")
+    p = argparse.ArgumentParser(description="Decode an EnCLAP checkpoint on the other dataset.")
     p.add_argument("--checkpoint", required=True, choices=DATASETS, help="the dataset the checkpoint was trained on")
+    p.add_argument("--size", default="base", choices=SIZES)
     p.add_argument("--checkpoint_dir", required=True)
+    p.add_argument("--checksums", default=None, help="sha256 lines of the downloads, for large "
+                                                     "[<checkpoint_dir>/../../../checksums.txt]")
     p.add_argument("--enclap_dir", required=True, help="their repository")
     p.add_argument("--features", required=True, type=Path, help="made by style_prior.enclap_features")
     p.add_argument("--home_check", required=True, type=Path, help="the checkpoint's repro folder (gate.json, "
@@ -221,11 +225,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     for f in [weights, args.features / "features.txt", train_csv, *(csv for _, csv, _ in sets)]:
         if not os.path.isfile(f):
             raise SystemExit(f"missing {f}")
+    name = model_label(args.checkpoint, args.size)
+    checksums = args.checksums or default_checksums(args.checkpoint_dir)
     weights_sha = sha256(weights)
-    gate = read_gate(args.home_check, args.checkpoint, weights_sha, args.features)
+    gate = read_gate(args.home_check, name, weights_sha, expected_sha256(args.checkpoint, args.size, checksums),
+                     args.features)
     for _, csv, split in sets:
         require_features(args.features, args.dataset, split, clips_of(csv, args.dataset))
-    print(f"checkpoint: enclap-base-{args.checkpoint} ({args.checkpoint_dir}); gate passed, CIDEr {gate['ours']}")
+    print(f"checkpoint: {name} ({args.checkpoint_dir}); gate passed, CIDEr {gate['ours']}")
     print(f"features: {args.features}  dataset: {args.dataset}  results: {args.output_dir}")
 
     import torch
@@ -244,9 +251,9 @@ def main(argv: Optional[list[str]] = None) -> None:
                          f"not those of the {args.checkpoint} checkpoint")
     record = {"weights_sha256": weights_sha, "enclap_commit": model.commit}
     out = args.output_dir
-    guard_folder(out, inputs_record(args.checkpoint, record, args.features, args.dataset, args.home_check, sets))
+    guard_folder(out, inputs_record(name, record, args.features, args.dataset, args.home_check, sets))
 
-    home_check(model, args.home_check, args.checkpoint, args.features, out)
+    home_check(model, args.home_check, args.checkpoint, args.features, out, name)
 
     def run_config(folder: Path, stem: str, label: str, make_processor=None) -> None:
         folder.mkdir(parents=True, exist_ok=True)

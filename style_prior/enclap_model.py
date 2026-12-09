@@ -1,4 +1,4 @@
-"""EnCLAP-base, loaded and decoded in the `audio` environment.
+"""EnCLAP (base or large), loaded and decoded in the `audio` environment.
 
 Their model class (modeling/enclap_bart.py of their repository, kept outside
 this repo) imports `_expand_mask` from transformers' BART module, which

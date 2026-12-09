@@ -321,9 +321,44 @@ def test_verdict(checkpoint, ours, passed):
     assert ef.verdict(checkpoint, ours)["passed"] is passed
 
 
+@pytest.mark.parametrize("checkpoint, ours, passed", [
+    ("audiocaps", 0.773, True), ("audiocaps", 0.7729, False), ("audiocaps", 0.833, True),
+    ("clotho", 0.396, True), ("clotho", 0.461, False), ("clotho", 0.3959, False)])
+def test_verdict_large(checkpoint, ours, passed):
+    assert ef.verdict(checkpoint, ours, "large")["passed"] is passed
+
+
+DIGEST_A, DIGEST_B = "a" * 64, "b" * 64
+
+
+@pytest.mark.parametrize("text", [
+    f"{DIGEST_A}  checkpoints/audiocaps/large/pytorch_model.bin\n{DIGEST_B}  checkpoints/clotho/large/pytorch_model.bin\n",
+    f"{DIGEST_B} *./checkpoints/clotho/large/pytorch_model.bin\n{DIGEST_A} *./checkpoints/audiocaps/large/pytorch_model.bin\n",
+    f"checkpoints/audiocaps/large/pytorch_model.bin {DIGEST_A.upper()}\n",
+])
+def test_large_weights_are_checked_against_checksums(tmp_path, text):
+    path = tmp_path / "checksums.txt"
+    path.write_text(text + f"{DIGEST_B}  checkpoints/audiocaps/base/pytorch_model.bin\n")
+    assert ef.expected_sha256("audiocaps", "large", path) == DIGEST_A
+    assert ef.expected_sha256("audiocaps", "base", path) == ef.SHA256["audiocaps"]      # base: pinned here
+
+
+def test_checksums_must_name_the_large_weights_once(tmp_path):
+    path = tmp_path / "checksums.txt"
+    path.write_text(f"{DIGEST_A}  checkpoints/clotho/large/pytorch_model.bin\n")
+    with pytest.raises(SystemExit, match="0 sha256"):
+        ef.expected_sha256("audiocaps", "large", path)
+    path.write_text(f"{DIGEST_A}  a/audiocaps/large/pytorch_model.bin\n{DIGEST_B}  b/audiocaps/large/pytorch_model.bin\n")
+    with pytest.raises(SystemExit, match="2 sha256"):
+        ef.expected_sha256("audiocaps", "large", path)
+    with pytest.raises(SystemExit, match="no checksums file"):
+        ef.expected_sha256("audiocaps", "large", tmp_path / "none.txt")
+
+
 def test_fixed_numbers():
     # From the plan (enclap-extension-plan.md) and the paper's Tables 1 and 2: changing them is changing the rule.
-    assert ef.PUBLISHED == {"audiocaps": 0.780, "clotho": 0.461} and ef.TOLERANCE == 0.03
+    assert ef.PUBLISHED == {("audiocaps", "base"): 0.780, ("clotho", "base"): 0.461,
+                            ("audiocaps", "large"): 0.803, ("clotho", "large"): 0.426} and ef.TOLERANCE == 0.03
     assert ef.SHA256["clap"].startswith("fb171dd9") and ef.SHA256["audiocaps"].startswith("2b5d868f")
     assert ef.SHA256["clotho"].startswith("e8de649a")
 
@@ -369,7 +404,7 @@ def test_gate_fails(repro):
 def test_gate_refuses_other_weights(repro):
     args, tmp = repro
     (tmp / "ckpt" / "pytorch_model.bin").write_bytes(b"other weights")
-    with pytest.raises(SystemExit, match="not the audiocaps checkpoint"):
+    with pytest.raises(SystemExit, match="not the enclap-base-audiocaps checkpoint"):
         ef.main(args)
     assert not (tmp / "gate.json").exists()
 
@@ -409,7 +444,7 @@ def sbatch(**env_vars):
     env = {k: v for k, v in os.environ.items()
            if k not in ("STAGE", "CHECKPOINT", "FEATURES", "ENCLAP_ROOT", "ENCLAP_DIR", "CKPT_DIR", "DATASET",
                         "DECODE_OUT", "EVAL_SETS", "CLAP_CKPT", "TARGETS", "PRIORS", "PRIOR_LM", "A", "B", "PUSH",
-                        "EOS_BIAS", "TUNED", "LM_ROOT", "CONFIRM_ARGS")}
+                        "EOS_BIAS", "TUNED", "LM_ROOT", "CONFIRM_ARGS", "SIZE", "CKPT_DIR")}
     env.update(DRY_RUN="1", **env_vars)
     return subprocess.run(["bash", str(SBATCH)], env=env, cwd=REPO_ROOT, capture_output=True, text=True)
 
@@ -448,3 +483,44 @@ def test_sbatch_dry_run_lms_grid_confirm(tmp_path):
     assert sbatch(STAGE="confirm", PRIOR_LM="clotho", **common).returncode != 0          # no TUNED
     result = sbatch(STAGE="confirm", PRIOR_LM="clotho", TUNED="t.json", **common)
     assert result.returncode == 0 and "picks: t.json" in result.stdout
+
+
+
+def test_gate_of_a_large_checkpoint(repro):
+    args, tmp = repro
+    (tmp / "checksums.txt").write_text(f"{hashlib.sha256(b'weights').hexdigest()}  checkpoints/audiocaps/large/"
+                                       "pytorch_model.bin\n")
+    large = [*args, "--size", "large", "--checksums", str(tmp / "checksums.txt")]
+    assert ef.main(large) == 1                                  # 0.7712 against 0.803: more than 0.03 below
+    gate = json.loads((tmp / "gate.json").read_text())
+    assert gate["checkpoint"] == "enclap-large-audiocaps" and gate["published"] == 0.803
+    (tmp / "checksums.txt").write_text(f"{'0' * 64}  checkpoints/audiocaps/large/pytorch_model.bin\n")
+    with pytest.raises(SystemExit, match="not the enclap-large-audiocaps checkpoint"):
+        ef.main(large)
+
+
+
+def test_sbatch_dry_run_large(tmp_path):
+    result = sbatch(STAGE="repro", CHECKPOINT="clotho", SIZE="large", SCRATCH_RECAP=str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert f"checkpoint: {tmp_path}/enclap/checkpoints/clotho/large" in result.stdout
+    assert f"results: {tmp_path}/enclap/clotho-large/repro" in result.stdout
+    result = sbatch(STAGE="decode", CHECKPOINT="audiocaps", SIZE="large", DATASET="clotho",
+                    DECODE_OUT=str(tmp_path / "o"), EVAL_SETS="evaluation:data/test.csv:test", SCRATCH_RECAP=str(tmp_path))
+    assert f"home check: {tmp_path}/enclap/audiocaps-large/repro" in result.stdout
+    assert sbatch(STAGE="repro", CHECKPOINT="clotho", SIZE="xl").returncode != 0
+
+
+def test_checksums_are_found_beside_the_checkpoints(tmp_path, monkeypatch):
+    root = tmp_path / "enclap"
+    folder = root / "checkpoints" / "clotho" / "large"
+    folder.mkdir(parents=True)
+    (root / "checksums.txt").write_text(f"{DIGEST_A}  checkpoints/clotho/large/pytorch_model.bin\n")
+    assert ef.default_checksums(folder) == root / "checksums.txt"
+    assert ef.expected_sha256("clotho", "large", ef.default_checksums(folder)) == DIGEST_A
+    linked = tmp_path / "elsewhere"
+    linked.symlink_to(root / "checkpoints")             # links are not followed: the file is where the path says
+    assert ef.default_checksums(linked / "clotho" / "large") == tmp_path / "checksums.txt"
+    monkeypatch.chdir(tmp_path)
+    ef.default_checksums("ckpt")                                            # a short relative path does not crash
+    assert ef.expected_sha256("clotho", "base", ef.default_checksums("x")) == ef.SHA256["clotho"]
