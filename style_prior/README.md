@@ -589,6 +589,20 @@ CHECKPOINT=audiocaps SIZE=large style_prior/submit.sh enclap-tune     # after it
 CHECKPOINT=clotho SIZE=large style_prior/submit.sh enclap-tune
 ```
 
+**On EnCLAP's own 957 AudioCaps test clips** (`enclap_subset.py`, no job; a
+minute or two on a login node with Java): the AudioCaps test results scored
+again on the 957 clips of EnCLAP's test CSV, as DRCap's table quotes
+EnCLAP-large, with their references and CIDEr's word weights over those
+clips. Plain decoding, the tuned length control and each pick, and the tuned
+fusion against plain decoding and the length control with intervals. The
+rule is not read here; it was read on all 975 clips.
+
+```bash
+python -m style_prior.enclap_subset $SCRATCH_RECAP/enclap/clotho-large/style_prior_audiocaps \
+    --tuned $SCRATCH_RECAP/enclap/audiocaps_tuned_enclap-large.json \
+    --theirs $SCRATCH_RECAP/enclap/audiocaps/repro/test_ours.csv     # writes subset_957.txt there
+```
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -665,6 +679,7 @@ CHECKPOINT=clotho SIZE=large style_prior/submit.sh enclap-tune
 | `enclap_model.py` | EnCLAP in the `audio` environment: their class with the shim, their inputs and decoding |
 | `enclap_decode.py` | EnCLAP on the other dataset: the gate and the home check first, then decode.py's files and grid |
 | `enclap_lm.py` | the style LMs in EnCLAP's layout, and their training captions |
+| `enclap_subset.py` | the AudioCaps test results on EnCLAP's own 957 clips, for published tables |
 | `drcap_clap/` | DRCap's CLAP, rebuilt from SLAM-LLM's code (MIT) so its checkpoint loads strictly |
 | `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `phoenix_enclap.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
 | `RESULTS.md` | the results through stage 4 |
