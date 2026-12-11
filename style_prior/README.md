@@ -603,6 +603,18 @@ python -m style_prior.enclap_subset $SCRATCH_RECAP/enclap/clotho-large/style_pri
     --theirs $SCRATCH_RECAP/enclap/audiocaps/repro/test_ours.csv     # writes subset_957.txt there
 ```
 
+**Copy rates** (`enclap_copies.py`, no job; seconds): for plain decoding, the
+tuned length control and every pick on a test set, the share of captions that
+are word for word one of the target dataset's training captions (the target
+LM's), one of the source dataset's, or no other clip's caption. Only rates are
+written, never a caption.
+
+```bash
+python -m style_prior.enclap_copies $SCRATCH_RECAP/enclap/audiocaps/style_prior_clotho \
+    --tuned $SCRATCH_RECAP/enclap/clotho_tuned_enclap-base.json \
+    --captions $SCRATCH_RECAP/enclap/lms/captions                     # writes copies.txt there
+```
+
 ## What the code guarantees
 
 * **The run's own inputs.** Features, caches and labels are read from the
@@ -680,6 +692,7 @@ python -m style_prior.enclap_subset $SCRATCH_RECAP/enclap/clotho-large/style_pri
 | `enclap_decode.py` | EnCLAP on the other dataset: the gate and the home check first, then decode.py's files and grid |
 | `enclap_lm.py` | the style LMs in EnCLAP's layout, and their training captions |
 | `enclap_subset.py` | the AudioCaps test results on EnCLAP's own 957 clips, for published tables |
+| `enclap_copies.py` | how often EnCLAP's captions are training captions word for word, per setting |
 | `drcap_clap/` | DRCap's CLAP, rebuilt from SLAM-LLM's code (MIT) so its checkpoint loads strictly |
 | `phoenix_style_prior.sbatch`, `phoenix_clotho.sbatch`, `phoenix_retrieval.sbatch`, `phoenix_enclap.sbatch`, `submit.sh` | the Slurm jobs and their wrapper |
 | `RESULTS.md` | the results through stage 4 |
