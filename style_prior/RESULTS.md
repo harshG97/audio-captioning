@@ -1,10 +1,10 @@
-# Style-prior fusion: results through stage 4
+# Style-prior fusion: results through stage 4, and on EnCLAP
 
-As of 2026-12-07. Every number here comes from the stage reports (`confirm.py`, `stage3_report.py`, `stage4_report.py`, `aac_check.py`); the plans and rules are in the project docs named in the README. No captions are reproduced.
+As of 2026-12-11. Every number here comes from the stage reports (`confirm.py`, `stage3_report.py`, `stage4_report.py`, `aac_check.py`, `enclap_subset.py`, `enclap_copies.py`); the plans and rules are in the project docs named in the README. No captions are reproduced.
 
 ## Summary
 
-The prior-subtracted fusion beats a tuned length control in both directions between AudioCaps and Clotho, on five of five seeds each way. It also adds to retrieval from AudioCaps to Clotho, but adds little from Clotho to AudioCaps, where retrieved AudioCaps captions already do most of the work.
+The prior-subtracted fusion beats a tuned length control in both directions between AudioCaps and Clotho, on five of five seeds each way. It also adds to retrieval from AudioCaps to Clotho, but adds little from Clotho to AudioCaps, where retrieved AudioCaps captions already do most of the work. On a published captioner, EnCLAP, decoded unchanged apart from the fusion, it holds in both directions at both sizes.
 
 | Setting | Seeds | Plain | Tuned length control | Tuned fusion | Fusion minus length control | Verdict |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -12,8 +12,12 @@ The prior-subtracted fusion beats a tuned length control in both directions betw
 | AudioCaps to Clotho, with retrieval (stage 3, LAION / DRCap retriever) | 2 + 2 | 0.243 / 0.234 | 0.289 / 0.284 | 0.358 / 0.351 | +0.066 to +0.069 | stacks |
 | Clotho to AudioCaps (stage 4) | 5 | 0.298 | 0.315 | 0.393 | +0.078 (sd 0.015) | transfers, replicates |
 | Clotho to AudioCaps, with retrieval (stage 4) | 5 | 0.499 | 0.503 | 0.527 | +0.025 (sd 0.012) | redundant |
+| EnCLAP-base, AudioCaps to Clotho | 1 | 0.161 | 0.161 | 0.268 | +0.107 | holds |
+| EnCLAP-base, Clotho to AudioCaps | 1 | 0.104 | 0.117 | 0.174 | +0.057 | holds |
+| EnCLAP-large, AudioCaps to Clotho | 1 | 0.135 | 0.135 | 0.207 | +0.072 | holds |
+| EnCLAP-large, Clotho to AudioCaps | 1 | 0.166 | 0.166 | 0.215 | +0.050 | holds |
 
-CIDEr on the full target test set (Clotho evaluation, 1,045 clips; AudioCaps test, 975 clips), means over seeds. Every verdict comes from a rule fixed before that stage's test set was decoded. The last row's verdict is read on seeds 42 and 1; seeds 2 to 4 were added afterwards and carry no verdict.
+CIDEr on the full target test set (Clotho evaluation, 1,045 clips; AudioCaps test, 975 clips), means over seeds. EnCLAP has one released checkpoint per size and direction, so one run each. Every verdict comes from a rule fixed before that stage's test set was decoded. The last row's verdict is read on seeds 42 and 1; seeds 2 to 4 were added afterwards and carry no verdict.
 
 ## Setup
 
@@ -104,6 +108,48 @@ CIDEr, AudioCaps test, 975 clips. KR-drcap means: plain 0.499, length control 0.
 - **Retrieval is clearly better than the fusion alone** (-0.099 to -0.132 on every seed). AudioCaps captions in the prompt beat Clotho ones by +0.10 to +0.12.
 - **The fusion pulls retrieval captions toward stock phrasing.** 24 to 28% of KR's fused captions equal an AudioCaps training caption word for word, against 6 to 8% for plain decoding.
 
+## EnCLAP: the fusion on a published captioner
+
+Stages 1 to 4 use our own captioners. Here the captioner is someone else's: EnCLAP (Kim et al., ICASSP 2024), which feeds EnCodec tokens and a CLAP embedding into BART. Its released checkpoints trained on AudioCaps only and on Clotho only, in the base and large sizes, are decoded with their own generation settings (4 beams, no repeated 3-grams), and only the fusion is added. Nothing of ours is in the model.
+
+- **Style LMs.** BART-base decoders trained as causal LMs on EnCLAP's own training captions (AudioCaps 49,274; Clotho 19,170), in EnCLAP's caption layout. The same two LMs serve both sizes.
+- **Procedure.** Stage 4's grid on the target's validation set, widened once where a pick sat on an edge; stage 2's rule on the target's test set (at least +0.03 CIDEr over the tuned length control, interval clear of zero, FENSE not falling against plain decoding). Large was added before any fused test decode of either size.
+- **Checks before any cross-dataset decode.** Their own evaluation of each checkpoint reproduces the paper within 0.03 CIDEr, and our decoding path gives their captions on every in-domain test clip (957 of 957 and 1,045 of 1,045, for both sizes).
+
+| Reproduction (their test sets) | Published | Ours |
+| --- | --- | --- |
+| EnCLAP-base, AudioCaps (957 clips) | 0.780 | 0.767 |
+| EnCLAP-base, Clotho (1,045 clips) | 0.461 | 0.460 |
+| EnCLAP-large, AudioCaps (957 clips) | 0.803 | 0.793 |
+| EnCLAP-large, Clotho (1,045 clips) | 0.426 | 0.409 |
+
+| Cross-dataset (tuned fusion minus tuned length control) | CIDEr | SPICE | METEOR | SPIDEr | FENSE vs plain |
+| --- | --- | --- | --- | --- | --- |
+| base, AudioCaps to Clotho | +0.107 [+0.091, +0.124] | +0.029 | +0.032 | +0.068 | +0.031 [+0.022, +0.040] |
+| base, Clotho to AudioCaps | +0.057 [+0.042, +0.071] | +0.032 | +0.037 | +0.044 | +0.086 [+0.076, +0.096] |
+| large, AudioCaps to Clotho | +0.072 [+0.055, +0.089] | +0.023 | +0.025 | +0.047 | -0.004 [-0.013, +0.005] |
+| large, Clotho to AudioCaps | +0.050 [+0.030, +0.069] | +0.034 | +0.028 | +0.042 | +0.029 [+0.017, +0.041] |
+
+95% intervals from a paired bootstrap over clips; every SPICE, METEOR and SPIDEr interval is clear of zero.
+
+- **Holds in all four.** The tuned fusion beats the tuned length control on CIDEr, SPICE, METEOR and SPIDEr every time. FENSE rises in three cases and stays flat in one (large, AudioCaps to Clotho), where large's plain captions already score high on it.
+- **The prior earns its place.** Against the best setting without a prior, the tuned fusion gains on every metric from AudioCaps to Clotho at both sizes; without the prior, FENSE falls below plain decoding in three of the four cases.
+- **The length push is optional.** Within noise in most comparisons.
+- **Against the published cross-dataset number.** On EnCLAP's own 957 AudioCaps test clips (the set DRCap's table uses, with their references), our plain EnCLAP-large scores 0.165 against the published 0.174, and the fusion takes it to 0.215. The 957-clip numbers track the 975-clip ones within 0.005.
+- **Gap to in-domain.** Against EnCLAP's own in-domain scores, the fusion closes 36% (base) and 26% (large) of the gap from AudioCaps to Clotho, and 11% and 8% from Clotho to AudioCaps. The in-domain AudioCaps numbers are on 957 clips, so the last two are approximate.
+- **Validation optimism.** Large, Clotho to AudioCaps had the smallest validation set (495 clips) and the widest search, and its margin fell from +0.124 on validation to +0.050 on test. The other three moved by 0.018 or less (+0.067 to +0.057, +0.089 to +0.107, +0.065 to +0.072).
+- **Departures from the plan, each fixed before the test results it could affect.** The base length control from Clotho to AudioCaps was extended to eos +6 until its best point was inside the range (only a stronger baseline). Base, AudioCaps to Clotho also confirmed its pre-widening pick as a sensitivity check: +0.100 against the primary's +0.107. Large, Clotho to AudioCaps tried b = 1.8 beyond its one widening; b = 1.5 stayed the peak, so the pick did not change.
+- **Copy rates: the fusion does not recall target captions; it stops recalling source ones.** Share of test captions that are word for word a training caption (`enclap_copies.py`):
+
+| | Target copies, plain / fused | Source copies, plain / fused | Distinct captions, plain / fused |
+| --- | --- | --- | --- |
+| base, AudioCaps to Clotho | 0.0% / 0.5% | 21.9% / 2.1% | 54% / 66% |
+| base, Clotho to AudioCaps | 0.1% / 0.2% | 37.7% / 0.1% | 21% / 25% |
+| large, AudioCaps to Clotho | 0.0% / 0.9% | 13.0% / 1.4% | 77% / 66% |
+| large, Clotho to AudioCaps | 0.8% / 3.4% | 3.4% / 0.1% | 36% / 25% |
+
+  Target copies stay at 3.4% or below, so the gains are not recalled target captions (the largest rise, +2.6 points [+1.3, +3.9] for large from Clotho to AudioCaps, is small). Plain EnCLAP often writes one of its own training captions, up to 38% of the time for base from Clotho to AudioCaps, and the fusion cuts that to 2.1% or less in every case (each drop's interval clear of zero). Distinct captions rise for base and fall for large. Without the prior the captions collapse onto fewer distinct ones (9% to 45% distinct), so the prior also keeps them varied.
+
 ## What the fusion buys, against in-domain and published numbers
 
 Without retrieval, the fusion closes about half of the gap to an in-domain captioner from AudioCaps to Clotho (49%), and about a fifth from Clotho to AudioCaps (22%), using target-dataset text only.
@@ -127,7 +173,7 @@ CIDEr, means over seeds. Gap closed = (fusion - plain) / (in-domain - plain).
 
 The results hold for one encoder, one decoder size and one dataset pair, and the main open question is whether the gains are better captions or closer imitation of the target's annotators.
 
-- **Scope.** BEATs fine-tuned on AudioSet labels, a GPT-2 medium decoder, AudioCaps and Clotho only. A published captioner (EnCLAP-base, both directions) is planned as the next test.
+- **Scope.** Two captioner families (ours: BEATs fine-tuned on AudioSet labels with a GPT-2 medium decoder; EnCLAP-base and -large), AudioCaps and Clotho only. EnCLAP has one checkpoint per size and direction, so its results are single runs.
 - **Style or meaning.** FENSE gains are small, and FENSE over the length control is clear of zero on 3 of 5 stage 2 seeds. A human or LLM-judge comparison of plain and fused captions is still to do.
 - **Validation and test differ on AudioCaps.** Validation references average 8.3 words and test references 10.3, so lengths tuned on validation come out short on test.
 - **Seeds.** Stage 3 has two seeds per family. Stage 4's KR seeds 2 to 4 were added after its verdict and are reported without one.
